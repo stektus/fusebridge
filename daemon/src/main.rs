@@ -604,7 +604,7 @@ impl State {
             zbus::fdo::Error::AccessDenied(reason)
         };
 
-        policy::check_options(&options).map_err(&deny)?;
+        policy::check_options(&options).map_err(deny)?;
         // Taken out of what the helper is given: through the bridge it would
         // watch the daemon's socket, not the application's. The daemon does
         // the watching instead, once the mount is up.
@@ -617,7 +617,7 @@ impl State {
         // path, is what gets mounted on.
         let approved =
             policy::check_mountpoint_within(&mountpoint, &self.allowed_roots, RESOLVE_TIMEOUT)
-                .map_err(&deny)?;
+                .map_err(deny)?;
         let mp = approved.path.clone();
 
         // Claim the mountpoint. Two requests naming the same directory must
