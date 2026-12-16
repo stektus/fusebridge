@@ -70,6 +70,13 @@ const REVERT_PAUSE: Duration = Duration::from_millis(50);
 /// happened — and concluding otherwise leaves the stray mount in place.
 const STRAY_WATCH: Duration = Duration::from_secs(2);
 const STRAY_POLL: Duration = Duration::from_millis(25);
+/// How long `fusermount3 -u` may take before it is stopped, and how often
+/// to look in on it. It runs without the registry lock, but it still holds
+/// its request and the record, which stays marked as being unmounted until
+/// it is done. Removing a mount takes milliseconds; one that takes longer
+/// than this is caught on something that is not coming back.
+const UNMOUNT_TIMEOUT: Duration = Duration::from_secs(10);
+const UNMOUNT_POLL: Duration = Duration::from_millis(20);
 
 struct MountRecord {
     app_id: String,
@@ -86,6 +93,18 @@ struct MountRecord {
     /// Where the mount was last seen. Refreshed from `dir` under the
     /// registry lock before anything is decided by it; see [`MountRecord::follow`].
     path: PathBuf,
+    /// The directory `dir` sits in and its name there: how the mount itself
+    /// is examined without walking `path` from the root, a walk that can be
+    /// made to hang — and it would hang with the registry locked. See
+    /// `mountinfo::unique_mount_id`.
+    parent: OwnedFd,
+    name: std::ffi::OsString,
+    /// An unmount of this mount is running, without the registry lock. The
+    /// record stays, so the mount keeps its place in the ration and its
+    /// path cannot be claimed again, but nothing else acts on it meanwhile:
+    /// a second unmount is refused, the sweep passes it over, and an
+    /// `auto_unmount` watcher waits to see how it ends.
+    unmounting: bool,
     /// Which mount this record is about. The map is keyed by path, and a
     /// path outlives the mount that sat on it: the mount can go away and
     /// another program's can take its place. Without this the daemon would
@@ -219,7 +238,8 @@ fn mount_now(record: &MountRecord) -> MountNow {
         Ok(None) => return MountNow::Gone,
         Err(_) => return MountNow::Unknown,
     };
-    match (record.unique_id, mountinfo::unique_mount_id(mp)) {
+    let now = mountinfo::unique_mount_id(record.parent.as_fd(), &record.name);
+    match (record.unique_id, now) {
         // The kernel's non-recycled id: an answer, not a guess.
         (Some(before), Some(now)) => {
             if now == before {
@@ -358,11 +378,15 @@ impl State {
     /// were made: a mount whose parent directory was renamed is still alive,
     /// and forgetting it would hand its application a free place in its
     /// ration and take away the means to unmount it.
+    ///
+    /// A record being unmounted is left to that unmount, which decides what
+    /// becomes of it.
     fn sweep_stale(&self, registry: &mut Registry) {
         registry.follow();
         let mounts = &mut registry.mounts;
         let missing: Vec<u64> = mounts
             .iter()
+            .filter(|(_, rec)| !rec.unmounting)
             .filter(|(_, rec)| matches!(mountinfo::find(&rec.path), Ok(None)))
             .map(|(id, _)| *id)
             .collect();
@@ -386,7 +410,7 @@ impl State {
         // of a partial reading, so one look is enough.
         let replaced: Vec<u64> = mounts
             .iter()
-            .filter(|(_, rec)| mount_now(rec) == MountNow::Replaced)
+            .filter(|(_, rec)| !rec.unmounting && mount_now(rec) == MountNow::Replaced)
             .map(|(id, _)| *id)
             .collect();
         for id in replaced {
@@ -596,9 +620,20 @@ impl State {
                 }
             }
 
-            let record = state.registry.lock().unwrap().mounts.remove(&id);
-            let Some(mut record) = record else {
-                return; // somebody unmounted it first
+            // An unmount already under way decides first. If it succeeds the
+            // record goes and there is nothing left to do; if it fails the
+            // mount is still there and the application still gone, so the
+            // job is still this thread's. It cannot wait long: the unmount's
+            // helper is given a deadline.
+            let mut record = loop {
+                let mut registry = state.registry.lock().unwrap();
+                match registry.mounts.get(&id) {
+                    None => return, // somebody unmounted it first
+                    Some(rec) if rec.unmounting => {}
+                    Some(_) => break registry.mounts.remove(&id).unwrap(),
+                }
+                drop(registry);
+                std::thread::sleep(UNMOUNT_POLL);
             };
             record.follow();
             let mp = record.path.clone();
@@ -968,7 +1003,7 @@ impl State {
             }
         );
         let key = entry.key();
-        let unique_id = mountinfo::unique_mount_id(&mp);
+        let unique_id = mountinfo::unique_mount_id(approved.parent.as_fd(), &approved.name);
         let journal_mp = mp.clone();
         let id = self.registry.lock().unwrap().add(MountRecord {
             app_id: caller.app_id,
@@ -976,6 +1011,9 @@ impl State {
             source: entry.source,
             dir: approved.dir,
             path: mp,
+            parent: approved.parent,
+            name: approved.name,
+            unmounting: false,
             key,
             unique_id,
             child,
@@ -993,12 +1031,21 @@ impl State {
 
     /// Unmount a mount previously created through this daemon, by the same
     /// application that created it.
+    ///
+    /// Nothing here walks the path, and the helper runs without the registry
+    /// lock: an application can make a walk hang with a mount of its own
+    /// that has stopped answering, and a hang under the lock would stop the
+    /// daemon for every application, not just the one that asked.
     fn unmount(&self, mountpoint: String, lazy: bool, sender: String) -> zbus::fdo::Result<()> {
         let caller = self.identify_caller(&sender)?;
 
-        // A dead FUSE endpoint may not canonicalize; fall back to the raw
-        // path if it matches a record exactly.
-        let mp = std::fs::canonicalize(&mountpoint).unwrap_or_else(|_| PathBuf::from(&mountpoint));
+        let mp = policy::lexical_path(&mountpoint).map_err(|reason| {
+            warn!(
+                "DENY unmount app={} pid={} mountpoint='{}': {}",
+                caller.app_id, caller.pid, mountpoint, reason
+            );
+            zbus::fdo::Error::AccessDenied(reason)
+        })?;
         if !policy::inside_allowed(&mp, &self.allowed_roots) {
             return Err(zbus::fdo::Error::AccessDenied(format!(
                 "'{}' is outside the allowed mount roots",
@@ -1006,11 +1053,57 @@ impl State {
             )));
         }
 
+        let Some(id) = self.claim_for_unmount(&caller, &mp)? else {
+            return Ok(());
+        };
+        let outcome = unmount_helper(&mp, lazy);
+
+        let mut registry = self.registry.lock().unwrap();
+        if let Err(reason) = outcome {
+            // The mount is still there, so the record stays, and is free for
+            // another attempt — or for the watcher, if the application has
+            // gone meanwhile.
+            if let Some(rec) = registry.mounts.get_mut(&id) {
+                rec.unmounting = false;
+            }
+            drop(registry);
+            error!(
+                "unmount FAILED app={} mountpoint='{}': {reason}",
+                caller.app_id,
+                mp.display()
+            );
+            return Err(zbus::fdo::Error::Failed(reason));
+        }
+        let record = registry.mounts.remove(&id);
+        drop(registry);
+        if let Some(mut rec) = record {
+            // fusermount3 with auto_unmount notices the unmount and exits.
+            std::thread::sleep(Duration::from_millis(100));
+            let _ = rec.child.try_wait();
+        }
+        info!(
+            "unmount OK app={} pid={} mountpoint='{}'",
+            caller.app_id,
+            caller.pid,
+            mp.display()
+        );
+        Ok(())
+    }
+
+    /// Find the caller's mount at `mp`, check it is still the mount the
+    /// record was made for, and mark it as being unmounted. Everything here
+    /// happens under the registry lock, and none of it waits on a
+    /// filesystem: the table comes from procfs, and the mount is examined
+    /// from its parent's descriptor (see `mountinfo::unique_mount_id`).
+    ///
+    /// `None` means there was nothing left to unmount: the mount had already
+    /// gone, and its record has been dropped.
+    fn claim_for_unmount(&self, caller: &Caller, mp: &Path) -> zbus::fdo::Result<Option<u64>> {
         let mut registry = self.registry.lock().unwrap();
         // Find the mount where it is now: the application may have moved it
         // by renaming a directory above it, and it is still its mount.
         registry.follow();
-        let found = registry.at(&mp);
+        let found = registry.at(mp);
         let mounts = &mut registry.mounts;
         let Some((id, record)) = found.and_then(|id| mounts.get(&id).map(|r| (id, r))) else {
             warn!(
@@ -1037,6 +1130,13 @@ impl State {
             ));
         }
 
+        if record.unmounting {
+            return Err(zbus::fdo::Error::Failed(format!(
+                "'{}' is already being unmounted",
+                mp.display()
+            )));
+        }
+
         // Is the mount at that path still the one this record was written
         // for? The record is keyed by path, and the path can outlive the
         // mount. Unmounting on the strength of the path alone would let the
@@ -1052,7 +1152,7 @@ impl State {
                     caller.app_id,
                     mp.display()
                 );
-                return Ok(());
+                return Ok(None);
             }
             MountNow::Replaced => {
                 let rec = mounts.remove(&id).unwrap();
@@ -1075,44 +1175,8 @@ impl State {
                 ));
             }
         }
-
-        let mut cmd = helper();
-        cmd.arg("-u");
-        if lazy {
-            cmd.arg("-z");
-        }
-        let output = cmd
-            .arg("--")
-            .arg(&mp)
-            .output()
-            .map_err(|e| zbus::fdo::Error::Failed(format!("cannot run {FUSERMOUNT}: {e}")))?;
-        if !output.status.success() {
-            let msg = String::from_utf8_lossy(&output.stderr);
-            let msg = msg.trim();
-            error!(
-                "unmount FAILED app={} mountpoint='{}': {} {}",
-                caller.app_id,
-                mp.display(),
-                output.status,
-                msg
-            );
-            return Err(zbus::fdo::Error::Failed(format!(
-                "fusermount3 -u failed ({}): {msg}",
-                output.status
-            )));
-        }
-
-        let mut rec = mounts.remove(&id).unwrap();
-        // fusermount3 with auto_unmount notices the unmount and exits.
-        std::thread::sleep(Duration::from_millis(100));
-        let _ = rec.child.try_wait();
-        info!(
-            "unmount OK app={} pid={} mountpoint='{}'",
-            caller.app_id,
-            caller.pid,
-            mp.display()
-        );
-        Ok(())
+        mounts.get_mut(&id).unwrap().unmounting = true;
+        Ok(Some(id))
     }
 
     /// List active mounts as (mountpoint, app_id, fstype, source).
@@ -1190,6 +1254,58 @@ fn helper() -> Command {
         cmd.pre_exec(|| fdpass::close_on_exec_from(3));
     }
     cmd
+}
+
+/// Run `fusermount3 -u` on `path` and say how it went, giving up on a helper
+/// that does not finish in time.
+///
+/// The helper walks the path again itself, so it can be caught on a
+/// filesystem that does not answer just as the daemon could. A helper
+/// stopped here may or may not have removed the mount; the record says it
+/// is still there, and the next look at the table settles which.
+fn unmount_helper(path: &Path, lazy: bool) -> Result<(), String> {
+    let mut cmd = helper();
+    cmd.arg("-u");
+    if lazy {
+        cmd.arg("-z");
+    }
+    let mut child = cmd
+        .arg("--")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run {FUSERMOUNT}: {e}"))?;
+    let deadline = Instant::now() + UNMOUNT_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(UNMOUNT_POLL),
+            Ok(None) => {
+                // Its real uid is the session user's, so it can be stopped.
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "fusermount3 -u did not finish within {} seconds and was stopped",
+                    UNMOUNT_TIMEOUT.as_secs()
+                ));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("cannot wait for {FUSERMOUNT}: {e}"));
+            }
+        }
+    };
+    if status.success() {
+        return Ok(());
+    }
+    let mut msg = String::new();
+    if let Some(mut err) = child.stderr.take() {
+        let _ = err.read_to_string(&mut msg);
+    }
+    Err(format!("fusermount3 -u failed ({status}): {}", msg.trim()))
 }
 
 fn print_usage() {

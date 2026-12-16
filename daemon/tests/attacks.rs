@@ -265,14 +265,25 @@ impl Drop for Fixture {
         for fd in self.served.lock().unwrap().drain(..) {
             unsafe { libc::close(fd) };
         }
-        // Nothing may be left mounted under the scratch directory.
-        for entry in mounted_under(&self.tmp) {
-            let _ = Command::new(FUSERMOUNT)
-                .args(["-u", "-z", "--"])
-                .arg(&entry)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+        // Nothing may be left mounted under the scratch directory. One pass
+        // is not always enough: a mount under another one's cover cannot be
+        // reached by the helper until the cover is gone, and taking the
+        // cover away does not take it along. So go round while it helps.
+        let mut left = mounted_under(&self.tmp);
+        while !left.is_empty() {
+            for entry in &left {
+                let _ = Command::new(FUSERMOUNT)
+                    .args(["-u", "-z", "--"])
+                    .arg(entry)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            let now = mounted_under(&self.tmp);
+            if now.len() >= left.len() {
+                break;
+            }
+            left = now;
         }
         let _ = std::fs::remove_dir_all(&self.tmp);
     }
@@ -1205,9 +1216,9 @@ fn a_component_swap_cannot_redirect_the_mount() {
     );
 }
 
-/// The daemon's `fusermount3` helpers that are mounting right now — not the
-/// ones it runs to unmount, which must be left to finish.
-fn mount_helpers_of(daemon: u32) -> Vec<i32> {
+/// The daemon's `fusermount3` helpers that are running right now: the ones
+/// mounting, or the ones unmounting (`-u`).
+fn helpers_of(daemon: u32, unmounting: bool) -> Vec<i32> {
     let mut helpers = Vec::new();
     let Ok(tasks) = std::fs::read_dir(format!("/proc/{daemon}/task")) else {
         return helpers;
@@ -1227,7 +1238,9 @@ fn mount_helpers_of(daemon: u32) -> Vec<i32> {
             // Empty for a moment in the middle of exec, after the name has
             // changed: look again on the next pass rather than guess.
             let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-            if cmdline.is_empty() || cmdline.split(|b| *b == 0).any(|arg| arg == b"-u") {
+            if cmdline.is_empty()
+                || cmdline.split(|b| *b == 0).any(|arg| arg == b"-u") != unmounting
+            {
                 continue;
             }
             helpers.push(pid);
@@ -1256,7 +1269,17 @@ struct FreezerState {
 }
 
 impl Freezer {
+    /// Catches the helpers that mount, and lets the ones that unmount run.
     fn new(daemon: u32) -> Freezer {
+        Freezer::catching(daemon, false)
+    }
+
+    /// Catches the helpers that unmount instead.
+    fn unmounting(daemon: u32) -> Freezer {
+        Freezer::catching(daemon, true)
+    }
+
+    fn catching(daemon: u32, unmounting: bool) -> Freezer {
         let state = Arc::new(std::sync::Mutex::new(FreezerState {
             armed: true,
             ..FreezerState::default()
@@ -1271,7 +1294,7 @@ impl Freezer {
                         // and thawing never interleave with a catch.
                         let mut state = state.lock().unwrap();
                         if state.armed {
-                            for pid in mount_helpers_of(daemon) {
+                            for pid in helpers_of(daemon, unmounting) {
                                 if state.seen.insert(pid) {
                                     unsafe { libc::kill(pid, libc::SIGSTOP) };
                                     state.stopped.push(pid);
@@ -1532,6 +1555,206 @@ fn a_stuck_request_does_not_hold_up_another_application() {
 
         let _ = stuck.join();
     });
+}
+
+/// Make a call from a thread of its own and hand back where its answer will
+/// arrive. On a regression the call may never return; the thread is not
+/// joined, so the test can still fail instead of hanging, and it ends when
+/// the fixture's bus goes away.
+fn call_in_background(
+    fx: &Fixture,
+    method: &'static str,
+    args: (String, bool),
+) -> std::sync::mpsc::Receiver<Result<(), String>> {
+    let proxy = fx.proxy();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let outcome = proxy
+            .call::<_, _, ()>(method, &args)
+            .map_err(|e| error_text(&e));
+        let _ = sender.send(outcome);
+    });
+    receiver
+}
+
+/// The unmount side of the same attack. Naming a path through a mount that
+/// does not answer used to send the daemon into the kernel to resolve it,
+/// for good — one worker thread lost per request, until the pool ran out.
+/// The daemon resolves nothing on unmount now, so the request is answered,
+/// and refused, at once.
+#[test]
+fn an_unmount_through_an_unresponsive_mount_is_answered_at_once() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount3 is unavailable");
+        return;
+    }
+    let fx = Fixture::new("unmount-wedge");
+    let hung = fx.mkdir("hung");
+    let after = fx.mkdir("after");
+    fx.mount(&hung, &[]).expect("the bait must mount");
+
+    let started = Instant::now();
+    let bait = hung.join("inside").display().to_string();
+    let answer = call_in_background(&fx, "Unmount", (bait, false));
+    match answer.recv_timeout(Duration::from_secs(5)) {
+        Ok(outcome) => {
+            let err = outcome.expect_err("nothing was mounted there");
+            assert!(err.contains("was not mounted through this daemon"), "{err}");
+        }
+        Err(_) => panic!(
+            "an unmount naming a path through an unresponsive mount was not answered in {:?}",
+            started.elapsed()
+        ),
+    }
+
+    fx.mount(&after, &[]).expect("the daemon must still work");
+    assert!(is_mounted(&after));
+}
+
+/// `fusermount3 -u` runs without the registry lock. While one application's
+/// unmount is under way — held here by stopping its helper — another
+/// application's mount goes through, and a second unmount of the same mount
+/// is told so instead of waiting.
+#[test]
+fn an_unmount_under_way_does_not_hold_up_anyone_else() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount3 is unavailable");
+        return;
+    }
+    let fx = Fixture::new("unmount-busy");
+    let daemon = fx.daemon.id();
+
+    for attempt in 0..5 {
+        let first = fx.mkdir(&format!("first{attempt}"));
+        let second = fx.mkdir(&format!("second{attempt}"));
+        fx.mount(&first, &[]).expect("the first mount must succeed");
+        // A mount still being served is busy to the kernel; let it go so
+        // the unmount can succeed once its helper is released.
+        fx.stop_serving();
+
+        let freezer = Freezer::unmounting(daemon);
+        let unmounted = call_in_background(&fx, "Unmount", (first.display().to_string(), false));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while freezer.stopped().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "the unmount never ran its helper"
+            );
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        freezer.arm(false);
+
+        let started = Instant::now();
+        let (mounted, waited, refused) = std::thread::scope(|scope| {
+            let other = scope.spawn(|| fx.mount(&second, &[]));
+            while !other.is_finished() && started.elapsed() < Duration::from_secs(3) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let waited = started.elapsed();
+            let in_time = other.is_finished();
+            // On a regression the lock is held for as long as the helper
+            // is: let it go, so the test fails instead of hanging.
+            if !in_time {
+                freezer.thaw();
+            }
+            let mounted = other.join().unwrap();
+            assert!(
+                in_time,
+                "a mount waited {waited:?} behind another application's unmount\n{}",
+                fx.journal()
+            );
+            let again = fx
+                .proxy()
+                .call::<_, _, ()>("Unmount", &(first.display().to_string(), false))
+                .map_err(|e| error_text(&e));
+            (mounted, waited, again)
+        });
+
+        // Only proof if the first unmount really was still waiting on its
+        // helper the whole time: a helper caught as it was leaving tested
+        // nothing, so try again.
+        let still_waiting = matches!(
+            unmounted.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        );
+        freezer.thaw();
+        drop(freezer);
+        let first_outcome = unmounted
+            .recv_timeout(Duration::from_secs(15))
+            .expect("the first unmount never finished");
+        if !still_waiting {
+            continue;
+        }
+
+        mounted.expect("the other mount must succeed");
+        assert!(waited < Duration::from_secs(3));
+        let err = refused.expect_err("a second unmount of the same mount must be refused");
+        assert!(err.contains("already being unmounted"), "{err}");
+        first_outcome.expect("the first unmount must succeed once its helper goes on");
+        assert!(!is_mounted(&first), "the first mount is still there");
+        return;
+    }
+    panic!("the unmount helper was never caught while it ran, so nothing was tested");
+}
+
+/// `fusermount3` mounts over a directory that is not empty. So a mount of
+/// the daemon's can end up under somebody's later mount on the directory
+/// above it, and a path to it then leads through that one. If that cover
+/// stops answering, every walk of the path stops with it — and the daemon
+/// examines its mounts with the registry locked, on every request. It must
+/// examine them from where they sit, not by walking there from the root.
+#[test]
+fn a_mount_covered_by_an_unresponsive_one_does_not_wedge_the_daemon() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount3 is unavailable");
+        return;
+    }
+    let fx = Fixture::new("cover");
+    let above = fx.mkdir("above");
+    let covered = above.join("m");
+    std::fs::create_dir(&covered).unwrap();
+    let after = fx.mkdir("after");
+    fx.mount(&covered, &[])
+        .expect("the mount to be covered must succeed");
+
+    // Not through the daemon, which refuses a directory that is not empty;
+    // the helper itself does not. Held and never served: a walk into it
+    // waits for an answer that does not come.
+    let _cover = serve_directly(&above);
+    let tops = mounted_under(&fx.root);
+    assert!(
+        tops.contains(&above),
+        "the cover did not mount, so nothing is tested: {tops:?}"
+    );
+
+    // Every request looks over the daemon's records, this one among them.
+    let started = Instant::now();
+    let listing = {
+        let proxy = fx.proxy();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(
+                proxy
+                    .call::<_, _, Vec<(String, String, String, String)>>("ListMounts", &())
+                    .map_err(|e| error_text(&e)),
+            );
+        });
+        receiver
+    };
+    match listing.recv_timeout(Duration::from_secs(5)) {
+        Ok(listed) => {
+            let listed = listed.expect("the listing must succeed");
+            assert!(
+                listed.iter().any(|(p, ..)| Path::new(p) == covered),
+                "the covered mount is still the daemon's and must still be listed: {listed:?}"
+            );
+        }
+        Err(_) => panic!(
+            "the daemon stopped answering once one of its mounts was covered ({:?})",
+            started.elapsed()
+        ),
+    }
+    fx.mount(&after, &[]).expect("the daemon must still work");
 }
 
 #[test]

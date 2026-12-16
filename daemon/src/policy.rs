@@ -14,10 +14,11 @@
 //! root). So the check resolves the path exactly once, keeps the resulting
 //! directory open, and every later step works through that descriptor.
 
+use std::ffi::OsString;
 use std::fs::File;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -104,6 +105,12 @@ pub fn check_options(options: &[String]) -> Result<(), String> {
 pub struct Approved {
     pub dir: File,
     pub path: PathBuf,
+    /// The directory `dir` sits in, opened through `dir` itself before
+    /// anything is mounted, and the name `dir` has there. Together they name
+    /// the mount once it is up without walking a path from the root: see
+    /// `mountinfo::unique_mount_id` for why that matters.
+    pub parent: OwnedFd,
+    pub name: OsString,
 }
 
 /// The path a descriptor currently refers to, via procfs.
@@ -261,7 +268,84 @@ pub fn check_mountpoint(raw: &str, allowed_roots: &[PathBuf]) -> Result<Approved
                 .join(", ")
         ));
     }
-    Ok(Approved { dir, path })
+
+    let name = path
+        .file_name()
+        .ok_or_else(|| format!("'{}' has no name to mount on", path.display()))?
+        .to_os_string();
+    let parent = open_parent(&dir).map_err(|e| {
+        format!(
+            "cannot open the directory '{}' sits in: {e}",
+            path.display()
+        )
+    })?;
+    // A parent on a different mount means `..` crossed one: either the
+    // directory is a mount's root already, or something is mounted over the
+    // directory it sits in — and a mount under a cover is one the daemon
+    // could only reach through that cover. Neither is a place to mount.
+    if crate::mountinfo::same_mount(dir.as_fd(), parent.as_fd()) == Some(false) {
+        return Err(format!(
+            "'{}' is a mount already, or the directory it sits in is covered by one",
+            path.display()
+        ));
+    }
+    Ok(Approved {
+        dir,
+        path,
+        parent,
+        name,
+    })
+}
+
+/// The directory `dir` sits in, opened only for naming things relative to
+/// it.
+fn open_parent(dir: &File) -> std::io::Result<OwnedFd> {
+    // SAFETY: a valid descriptor and a NUL-terminated name; the result is
+    // checked before it is owned.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c"..".as_ptr(),
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: just opened, owned by nobody else.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// The mountpoint an unmount request names, made absolute and tidy without
+/// asking any filesystem anything.
+///
+/// The daemon used to resolve it, and resolving walks the path — which an
+/// application can route through a mount of its own that has stopped
+/// answering. The walk then never returns, and each such request kept one
+/// of the daemon's worker threads for good. Nothing needs resolving here:
+/// the path is only used to pick one of the caller's own mounts, which are
+/// recorded by their resolved paths, and the shim resolves what the library
+/// gave it before asking. So the request has to arrive resolved: absolute,
+/// and without `..`, which cannot be undone without looking at the disk.
+pub fn lexical_path(raw: &str) -> Result<PathBuf, String> {
+    let path = Path::new(raw);
+    if !path.is_absolute() {
+        return Err(format!("'{raw}' is not an absolute path"));
+    }
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir => out.push("/"),
+            Component::Normal(name) => out.push(name),
+            Component::CurDir => {}
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "'{raw}' is not a resolved path: it goes through '..'"
+                ));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// True if `path` sits strictly inside one of the allowed roots.
@@ -427,6 +511,54 @@ mod tests {
         assert_eq!(fd_path(&approved.dir).unwrap(), root.join("moved"));
 
         std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    /// The parent and name kept for naming the mount later must lead back
+    /// to the very directory that was approved, and keep doing so after the
+    /// directory above it is renamed.
+    #[test]
+    fn approved_parent_and_name_lead_back_to_the_directory() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tmpdir("parent");
+        let root = tmp.join("root");
+        let drive = root.join("p").join("drive");
+        std::fs::create_dir_all(&drive).unwrap();
+        let allowed = vec![std::fs::canonicalize(&root).unwrap()];
+
+        let approved = check_mountpoint(drive.to_str().unwrap(), &allowed).unwrap();
+        assert_eq!(approved.name, "drive");
+        std::fs::rename(root.join("p"), root.join("q")).unwrap();
+
+        let name = std::ffi::CString::new(approved.name.as_bytes()).unwrap();
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::fstatat(
+                approved.parent.as_raw_fd(),
+                name.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+        assert_eq!(st.st_ino, approved.dir.metadata().unwrap().ino());
+
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn an_unmount_path_is_tidied_without_touching_the_disk() {
+        assert_eq!(
+            lexical_path("/home/u/CloudDrives//x/./y/").unwrap(),
+            PathBuf::from("/home/u/CloudDrives/x/y")
+        );
+        assert_eq!(lexical_path("/").unwrap(), PathBuf::from("/"));
+        // Relative paths and `..` mean something only once the disk has
+        // been asked, which is what this must not do.
+        assert!(lexical_path("x/y").is_err());
+        assert!(lexical_path("./x").is_err());
+        assert!(lexical_path("").is_err());
+        assert!(lexical_path("/home/u/CloudDrives/x/../y").is_err());
+        assert!(lexical_path("/home/u/CloudDrives/x/..").is_err());
     }
 
     #[test]

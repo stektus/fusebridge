@@ -10,6 +10,7 @@
 //! application. So paths stay bytes from end to end here.
 
 use std::ffi::OsStr;
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -214,30 +215,72 @@ pub fn new_connections(
 ///
 /// `None` when the kernel does not supply it — before 6.8, notably on the
 /// 6.1 kernel of Debian 12 — leaving the caller to fall back on the table.
-pub fn unique_mount_id(path: &Path) -> Option<u64> {
-    // Not in the libc crate yet.
-    const STATX_MNT_ID_UNIQUE: libc::c_uint = 0x4000;
-    use std::os::unix::ffi::OsStrExt;
+///
+/// The mount is named as `name` inside the directory `parent` is open on,
+/// never by a path from the root, because walking a path can hang. A
+/// mountpoint's parent can be covered by a later mount — `fusermount3`
+/// mounts over a directory that is not empty — and a path through it then
+/// goes through whatever filesystem covers it; if that one has stopped
+/// answering, so does the walk (measured on 7.3: a `statx` by path through a
+/// stalled cover never returned, with or without `AT_STATX_DONT_SYNC`). A
+/// walk that starts at a descriptor does not enter a mount sitting on its
+/// starting directory, so it sees the parent as it was when it was opened
+/// (measured: same id, at once). The name cannot change under the mount:
+/// a directory that is a mountpoint cannot be renamed.
+///
+/// Asking for nothing but the mount id does not reach the mounted
+/// filesystem itself: FUSE drops the fields it does not supply, finds it has
+/// nothing left to ask, and answers from what it has (measured: immediate on
+/// a mount whose server sleeps through every request).
+pub fn unique_mount_id(parent: BorrowedFd<'_>, name: &OsStr) -> Option<u64> {
+    let name = std::ffi::CString::new(name.as_bytes()).ok()?;
+    let (mask, id) = statx_mount(
+        parent,
+        &name,
+        libc::AT_SYMLINK_NOFOLLOW,
+        STATX_MNT_ID_UNIQUE,
+    )?;
+    (mask & STATX_MNT_ID_UNIQUE != 0).then_some(id)
+}
 
-    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+/// Whether two open files are on the same mount, or `None` when the kernel
+/// cannot say (before 5.8).
+pub fn same_mount(a: BorrowedFd<'_>, b: BorrowedFd<'_>) -> Option<bool> {
+    let want = STATX_MNT_ID | STATX_MNT_ID_UNIQUE;
+    let (mask_a, id_a) = statx_mount(a, c"", libc::AT_EMPTY_PATH, want)?;
+    let (mask_b, id_b) = statx_mount(b, c"", libc::AT_EMPTY_PATH, want)?;
+    // Both answers have to be the same kind of id to be compared.
+    let kind = mask_a & want;
+    (kind != 0 && kind == mask_b & want).then_some(id_a == id_b)
+}
+
+// Not in the libc crate yet.
+const STATX_MNT_ID: libc::c_uint = 0x1000;
+const STATX_MNT_ID_UNIQUE: libc::c_uint = 0x4000;
+
+/// The mount id of `name` relative to `dir`, with the mask the kernel
+/// returned. The mask is the kernel saying which fields it actually filled:
+/// asking for a field it does not know about is not an error, it is a
+/// silence. With both kinds of id asked for, the unique one wins.
+fn statx_mount(
+    dir: BorrowedFd<'_>,
+    name: &std::ffi::CStr,
+    flags: libc::c_int,
+    want: libc::c_uint,
+) -> Option<(libc::c_uint, u64)> {
     let mut stx: libc::statx = unsafe { std::mem::zeroed() };
-    // SAFETY: the path is a valid NUL-terminated string that outlives the
-    // call, and the buffer is owned by this frame.
+    // SAFETY: the descriptor is open for the call, the name is a valid
+    // NUL-terminated string that outlives it, and the buffer is this frame's.
     let rc = unsafe {
         libc::statx(
-            libc::AT_FDCWD,
-            c_path.as_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW | libc::AT_STATX_SYNC_AS_STAT,
-            STATX_MNT_ID_UNIQUE,
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::AT_STATX_SYNC_AS_STAT,
+            want,
             &mut stx,
         )
     };
-    // The mask is the kernel saying which fields it actually filled: asking
-    // for a field it does not know about is not an error, it is a silence.
-    if rc != 0 || stx.stx_mask & STATX_MNT_ID_UNIQUE == 0 {
-        return None;
-    }
-    Some(stx.stx_mnt_id)
+    (rc == 0).then_some((stx.stx_mask, stx.stx_mnt_id))
 }
 
 /// Could this mount be one this operation caused? It has to sit somewhere
@@ -272,6 +315,20 @@ pub fn find(mount_point: &Path) -> std::io::Result<Option<MountEntry>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_mount_tells_mounts_apart() {
+        use std::os::fd::AsFd;
+        let tmp = std::env::temp_dir();
+        let a = std::fs::File::open(&tmp).unwrap();
+        let b = std::fs::File::open(&tmp).unwrap();
+        let proc = std::fs::File::open("/proc/self").unwrap();
+        // Skipped only on kernels that cannot say (before 5.8).
+        if let Some(same) = same_mount(a.as_fd(), b.as_fd()) {
+            assert!(same);
+            assert_eq!(same_mount(a.as_fd(), proc.as_fd()), Some(false));
+        }
+    }
 
     fn connection(dev: &str, ino: u64) -> Connection {
         Connection {

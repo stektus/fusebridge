@@ -113,7 +113,10 @@ interface org.freedesktop.portal.Fuse {
           in  h      comm_fd,
           in  a{sv}  options_extra);
 
-    Unmount(in s mountpoint,
+    /* `mountpoint` arrives resolved and is only compared with the
+       mounts this caller owns: resolving it would walk the path, and the
+       caller can make that walk hang inside a mount of its own. */
+    Unmount(in s mountpoint,     /* absolute, resolved path */
             in b lazy);
 
     /* Mounts this caller currently owns: mountpoint, fstype, source. */
