@@ -24,14 +24,103 @@ use std::time::Duration;
 
 /// Checks still stuck in the kernel, and how many are tolerated.
 ///
-/// Resolving a path can block forever — the path may lead through a FUSE
+/// Touching a path can block forever — the path may lead through a FUSE
 /// mount whose server has stopped answering, and an application can arrange
 /// exactly that with a mount of its own. Each check therefore runs on its
-/// own thread and is abandoned if it does not come back in time. Abandoned
-/// threads are counted, and once too many are stuck the daemon stops
-/// starting new ones rather than accumulating them without limit.
-static STUCK_CHECKS: AtomicUsize = AtomicUsize::new(0);
-const MAX_STUCK_CHECKS: usize = 32;
+/// own thread and is abandoned if it does not come back in time. Every such
+/// thread holds a place in this one budget until it returns, and once the
+/// budget is spent the daemon starts no more of them rather than
+/// accumulating them without limit. That covers both kinds of check: the
+/// resolution of a mountpoint and the question whether a mount is still
+/// connected, which a failed request asks of mounts other applications made.
+static STUCK_CHECKS: Budget = Budget::new(32);
+
+/// A fixed number of places, taken and given back atomically.
+pub struct Budget {
+    used: AtomicUsize,
+    max: usize,
+}
+
+/// One place in a `Budget`, given back when dropped — also when the thread
+/// holding it unwinds, which a counter decremented by hand would miss.
+pub struct Place {
+    budget: &'static Budget,
+}
+
+impl Budget {
+    pub const fn new(max: usize) -> Self {
+        Self {
+            used: AtomicUsize::new(0),
+            max,
+        }
+    }
+
+    /// A place, if one is free. Checking and taking are one step: a check
+    /// followed by an increment lets every caller that checked at the same
+    /// moment through, past the limit.
+    pub fn take(&'static self) -> Option<Place> {
+        // Written out rather than `fetch_update`, which newer toolchains
+        // deprecate in favour of a name older ones do not have.
+        let mut used = self.used.load(Ordering::Acquire);
+        loop {
+            if used >= self.max {
+                return None;
+            }
+            match self.used.compare_exchange_weak(
+                used,
+                used + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Place { budget: self }),
+                Err(now) => used = now,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn used(&self) -> usize {
+        self.used.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.budget.used.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Why a check run by `within` gave no answer.
+#[derive(Debug, PartialEq, Eq)]
+enum Missed {
+    /// No thread could be started, so nothing was asked.
+    NotStarted,
+    /// Asked, and no answer came in time.
+    Late,
+}
+
+/// Run `work` on a thread of its own that holds `place` until it returns,
+/// and wait at most `timeout` for its answer.
+fn within<T: Send + 'static>(
+    place: Place,
+    timeout: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Missed> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    // If the thread cannot be started the closure is dropped unrun, and the
+    // place with it.
+    std::thread::Builder::new()
+        .name("fb-check".into())
+        .spawn(move || {
+            let answer = work();
+            drop(place);
+            // If nobody is listening any more the answer is dropped here,
+            // which is what should happen to a result nobody waited for.
+            let _ = sender.send(answer);
+        })
+        .map_err(|_| Missed::NotStarted)?;
+    receiver.recv_timeout(timeout).map_err(|_| Missed::Late)
+}
 
 /// Mount options the daemon refuses to forward. `allow_other`/`allow_root`
 /// would expose the sandboxed filesystem to other users of the machine.
@@ -133,28 +222,30 @@ pub fn check_mountpoint_within(
     allowed_roots: &[PathBuf],
     timeout: Duration,
 ) -> Result<Approved, String> {
-    if STUCK_CHECKS.load(Ordering::Relaxed) >= MAX_STUCK_CHECKS {
-        return Err(
-            "too many mountpoint checks are stuck on filesystems that are not responding".into(),
-        );
-    }
-    let (sender, receiver) = std::sync::mpsc::channel();
+    check_mountpoint_on(&STUCK_CHECKS, raw, allowed_roots, timeout)
+}
+
+fn check_mountpoint_on(
+    budget: &'static Budget,
+    raw: &str,
+    allowed_roots: &[PathBuf],
+    timeout: Duration,
+) -> Result<Approved, String> {
+    let Some(place) = budget.take() else {
+        return Err("too many checks are stuck on filesystems that are not responding".into());
+    };
     let raw_owned = raw.to_string();
     let roots = allowed_roots.to_vec();
-    STUCK_CHECKS.fetch_add(1, Ordering::Relaxed);
-    std::thread::spawn(move || {
-        let result = check_mountpoint(&raw_owned, &roots);
-        STUCK_CHECKS.fetch_sub(1, Ordering::Relaxed);
-        // If nobody is listening any more the descriptor is dropped here,
-        // which is what should happen to a mountpoint nobody waited for.
-        let _ = sender.send(result);
-    });
-    receiver.recv_timeout(timeout).unwrap_or_else(|_| {
-        Err(format!(
+    // An approval that arrives too late is dropped with its descriptor,
+    // which is what should happen to a mountpoint nobody waited for.
+    match within(place, timeout, move || check_mountpoint(&raw_owned, &roots)) {
+        Ok(result) => result,
+        Err(Missed::NotStarted) => Err("cannot start a thread to check the mountpoint".into()),
+        Err(Missed::Late) => Err(format!(
             "'{raw}' did not answer within {} seconds: the filesystem it sits on is not responding",
             timeout.as_secs()
-        ))
-    })
+        )),
+    }
 }
 
 /// What a mount has to say for itself.
@@ -166,8 +257,11 @@ pub enum Liveness {
     Disconnected,
     /// Nobody answered in time. A mount whose server has gone away without
     /// the connection being closed behaves like this, and so does one that
-    /// is merely slow.
+    /// is merely slow. Not disconnected, either: that answers at once.
     Silent,
+    /// Not asked: too many checks are already stuck (see `STUCK_CHECKS`), or
+    /// no thread could be started. Says nothing about the mount at all.
+    Unasked,
 }
 
 /// Whether a mount is one the daemon just made, judged by what letting go of
@@ -180,7 +274,9 @@ pub enum Liveness {
 /// other program whose server died on its own, and deciding when that should
 /// be cleaned up is not this daemon's business.
 pub fn is_ours(before: Liveness, after: Liveness) -> bool {
-    before != Liveness::Disconnected && after == Liveness::Disconnected
+    // A question that was never asked proves nothing either way: the mount
+    // may have been disconnected all along.
+    matches!(before, Liveness::Answering | Liveness::Silent) && after == Liveness::Disconnected
 }
 
 /// Whether a failed request means the connection behind a mount is gone for
@@ -208,19 +304,35 @@ fn means_disconnected(errno: i32) -> bool {
 
 /// Ask a mount whether it is still connected, without being able to hang on
 /// the answer: a mount with no one serving it never replies at all.
+///
+/// The question costs a place in `STUCK_CHECKS` like any other check: the
+/// mounts asked about are not this daemon's, and one whose server has
+/// stopped answering would otherwise strand a thread every time it happened
+/// to be a candidate.
+///
+/// The last component is not followed: a mountpoint is a directory, and a
+/// symlink standing where one was recorded leads somewhere else entirely.
+/// With no place free, or no thread to ask on, the answer is `Unasked`.
 pub fn liveness_within(path: &Path, timeout: Duration) -> Liveness {
-    let (sender, receiver) = std::sync::mpsc::channel();
+    liveness_on(&STUCK_CHECKS, path, timeout)
+}
+
+fn liveness_on(budget: &'static Budget, path: &Path, timeout: Duration) -> Liveness {
+    let Some(place) = budget.take() else {
+        return Liveness::Unasked;
+    };
     let owned = path.to_path_buf();
-    STUCK_CHECKS.fetch_add(1, Ordering::Relaxed);
-    std::thread::spawn(move || {
-        let answer = match std::fs::metadata(&owned) {
+    let asked = within(place, timeout, move || {
+        match std::fs::symlink_metadata(&owned) {
             Err(e) if e.raw_os_error().is_some_and(means_disconnected) => Liveness::Disconnected,
             _ => Liveness::Answering,
-        };
-        STUCK_CHECKS.fetch_sub(1, Ordering::Relaxed);
-        let _ = sender.send(answer);
+        }
     });
-    receiver.recv_timeout(timeout).unwrap_or(Liveness::Silent)
+    match asked {
+        Ok(answer) => answer,
+        Err(Missed::Late) => Liveness::Silent,
+        Err(Missed::NotStarted) => Liveness::Unasked,
+    }
 }
 
 /// Validate a mountpoint request, returning it pinned by a descriptor.
@@ -613,6 +725,137 @@ mod tests {
         assert!(!is_ours(Answering, Silent));
         assert!(!is_ours(Disconnected, Answering));
         assert!(!is_ours(Disconnected, Silent));
+
+        // A question that was never asked proves nothing. Before: the mount
+        // may have been dead all along. After: it may not have died.
+        assert!(!is_ours(Unasked, Disconnected));
+        assert!(!is_ours(Answering, Unasked));
+        assert!(!is_ours(Silent, Unasked));
+        assert!(!is_ours(Unasked, Unasked));
+    }
+
+    /// Wait for a budget to settle at `used`: a place is given back by a
+    /// thread that has already answered, a moment after the answer.
+    fn settles_at(budget: &Budget, used: usize) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while budget.used() != used {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
+    #[test]
+    fn a_budget_is_never_overspent_by_callers_that_arrive_together() {
+        static BUDGET: Budget = Budget::new(4);
+        const CALLERS: usize = 64;
+
+        for round in 0..300 {
+            let start = std::sync::Barrier::new(CALLERS);
+            let taken: Vec<Option<Place>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..CALLERS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            BUDGET.take()
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let granted = taken.iter().filter(|p| p.is_some()).count();
+            assert_eq!(granted, 4, "round {round}: {granted} places out of 4");
+            assert_eq!(BUDGET.used(), 4);
+            drop(taken);
+            assert_eq!(BUDGET.used(), 0);
+        }
+    }
+
+    #[test]
+    fn a_place_is_given_back_when_its_check_panics() {
+        static BUDGET: Budget = Budget::new(1);
+
+        let place = BUDGET.take().unwrap();
+        let outcome = within(place, Duration::from_secs(5), || -> () {
+            panic!("a check that panics (expected in this test)")
+        });
+        assert_eq!(outcome, Err(Missed::Late));
+        assert!(
+            settles_at(&BUDGET, 0),
+            "the place went down with the thread"
+        );
+        assert!(BUDGET.take().is_some());
+    }
+
+    /// An abandoned check keeps its place for as long as it is stuck, and
+    /// both kinds of check draw on the same places: stuck mountpoint checks
+    /// stop liveness questions, and the other way round.
+    #[test]
+    fn checks_that_are_stuck_keep_their_places_and_others_are_refused() {
+        static BUDGET: Budget = Budget::new(2);
+        let dir = std::env::temp_dir().join(format!("fb-budget-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw = dir.join("m");
+        std::fs::create_dir_all(&raw).unwrap();
+        let roots = vec![dir.clone()];
+
+        // Two checks that will not come back until released.
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = std::sync::Arc::new(std::sync::Mutex::new(gate));
+        for _ in 0..2 {
+            let gate = std::sync::Arc::clone(&gate);
+            let place = BUDGET.take().unwrap();
+            let late = within(place, Duration::from_millis(20), move || {
+                let _ = gate.lock().unwrap().recv();
+            });
+            assert_eq!(late, Err(Missed::Late));
+        }
+        assert_eq!(BUDGET.used(), 2, "an abandoned check gave its place back");
+
+        // Neither question is put to the disk while they are stuck, and the
+        // answer comes at once rather than after a timeout.
+        let started = std::time::Instant::now();
+        assert_eq!(
+            liveness_on(&BUDGET, &dir, Duration::from_secs(5)),
+            Liveness::Unasked
+        );
+        let refused = check_mountpoint_on(
+            &BUDGET,
+            raw.to_str().unwrap(),
+            &roots,
+            Duration::from_secs(5),
+        );
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.contains("too many checks are stuck")),
+            "{:?}",
+            refused.err()
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(BUDGET.used(), 2);
+
+        // Once they come back, both kinds are asked again.
+        drop(release);
+        assert!(settles_at(&BUDGET, 0));
+        assert_eq!(
+            liveness_on(&BUDGET, &dir, Duration::from_secs(5)),
+            Liveness::Answering
+        );
+        let approved = check_mountpoint_on(
+            &BUDGET,
+            raw.to_str().unwrap(),
+            &roots,
+            Duration::from_secs(5),
+        );
+        assert!(approved.is_ok(), "{:?}", approved.err());
+        drop(approved);
+        assert!(settles_at(&BUDGET, 0));
+
+        let _ = std::fs::remove_dir(&raw);
+        let _ = std::fs::remove_dir(&dir);
     }
 
     #[test]

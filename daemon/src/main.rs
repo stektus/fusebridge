@@ -527,7 +527,7 @@ impl State {
                 let was = before
                     .get(*path)
                     .copied()
-                    .unwrap_or(policy::Liveness::Silent);
+                    .unwrap_or(policy::Liveness::Unasked);
                 let now = policy::liveness_within(path, LIVENESS_TIMEOUT);
                 if policy::is_ours(was, now) {
                     return true;
