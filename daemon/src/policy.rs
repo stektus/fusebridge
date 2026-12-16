@@ -126,9 +126,6 @@ fn within<T: Send + 'static>(
 /// would expose the sandboxed filesystem to other users of the machine.
 const FORBIDDEN_OPTIONS: &[&str] = &["allow_other", "allow_root"];
 
-/// Options the daemon cannot honour, and will not pretend to.
-const UNSUPPORTED_OPTIONS: &[(&str, &str)] = &[];
-
 /// The option the daemon honours itself rather than passing on.
 ///
 /// `auto_unmount` normally works by `fusermount3` outliving the mount and
@@ -174,8 +171,10 @@ pub fn check_options(options: &[String]) -> Result<(), String> {
         if FORBIDDEN_OPTIONS.contains(&key) {
             return Err(format!("mount option '{key}' is not allowed"));
         }
-        if let Some((_, why)) = UNSUPPORTED_OPTIONS.iter().find(|(name, _)| *name == key) {
-            return Err(format!("mount option '{key}' is not supported: {why}"));
+        // A NUL ends the argument the helper is given, so what it would read
+        // is not what was sent; and an option without a name means nothing.
+        if opt.contains('\0') || key.is_empty() {
+            return Err(format!("malformed mount option {opt:?}"));
         }
         if opt.contains(',') {
             return Err(format!("malformed mount option '{opt}'"));
@@ -531,6 +530,27 @@ mod tests {
                 "accepted '{smuggled}'"
             );
         }
+    }
+
+    /// An option with no name says nothing a helper could act on, and a NUL
+    /// cannot reach the helper at all: it ends the argument. Both are refused
+    /// before anything is reserved, rather than surfacing later as a helper
+    /// that fails to start or reads something other than what was sent.
+    #[test]
+    fn rejects_empty_and_nul_options() {
+        for bad in [
+            "",
+            " ",
+            "\t",
+            "=x",
+            " =x",
+            "fsname=a\0b",
+            "rw\0allow_other",
+            "\0",
+        ] {
+            assert!(check_options(&[bad.into()]).is_err(), "accepted {bad:?}");
+        }
+        assert!(check_options(&["rw".into(), "".into()]).is_err());
     }
 
     /// Trimming is for the comparison only — ordinary options, including

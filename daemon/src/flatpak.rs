@@ -42,24 +42,34 @@ use std::os::unix::fs::OpenOptionsExt;
 /// Extract the app id from `.flatpak-info` content (`[Application] name=`).
 /// A bare `flatpak run <runtime>` shell carries `[Runtime]` instead — still
 /// a sandboxed Flatpak instance, so its name is accepted as the id.
+///
+/// `None` when there is no usable name: an empty one, or an `[Application]`
+/// section without one (which is a malformed application, not a runtime
+/// shell, so the runtime's name does not stand in for it).
 pub fn parse_app_id(content: &str) -> Option<String> {
     let mut section = "";
+    let mut application = false;
     let mut runtime_name = None;
     for line in content.lines() {
         let line = line.trim();
         if line.starts_with('[') {
             section = line;
+            application |= section == "[Application]";
             continue;
         }
         if let Some(v) = line.strip_prefix("name=") {
+            let v = v.trim();
             match section {
-                "[Application]" => return Some(v.trim().to_string()),
-                "[Runtime]" => runtime_name = Some(v.trim().to_string()),
+                "[Application]" => return (!v.is_empty()).then(|| v.to_string()),
+                "[Runtime]" => runtime_name = Some(v.to_string()),
                 _ => {}
             }
         }
     }
-    runtime_name
+    if application {
+        return None;
+    }
+    runtime_name.filter(|v| !v.is_empty())
 }
 
 /// A caller's procfs entry, held open so that it keeps describing the same
@@ -156,12 +166,17 @@ impl Pinned {
     /// Read the caller's `.flatpak-info`.
     ///
     /// `Ok(Some(app_id))` for a sandboxed caller, `Ok(None)` when the file
-    /// does not exist (the caller is not a Flatpak app), `Err` otherwise.
+    /// does not exist (the caller is not a Flatpak app), `Err` otherwise —
+    /// a file that names nobody included.
     pub fn app_id(&self) -> Result<Option<String>> {
         match std::fs::read_to_string(self.path("root/.flatpak-info")) {
-            Ok(content) => Ok(Some(
-                parse_app_id(&content).unwrap_or_else(|| "unknown".into()),
-            )),
+            // Flatpak writes this file and the application cannot change
+            // it, so a missing name is a broken file rather than a forgery.
+            // Still no identity, though, and no stand-in for one: every
+            // caller given the same stand-in could act on the others' mounts.
+            Ok(content) => parse_app_id(&content).map(Some).ok_or_else(|| {
+                Error::new(ErrorKind::InvalidData, ".flatpak-info names no application")
+            }),
             // NotFound: no such file, i.e. not a Flatpak app.
             // ESRCH: the process died and the pinned procfs entry went stale.
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
@@ -205,6 +220,31 @@ mod tests {
     fn application_wins_over_runtime() {
         let content = "[Runtime]\nname=org.fd.Platform\n[Application]\nname=org.real.App\n";
         assert_eq!(parse_app_id(content), Some("org.real.App".into()));
+    }
+
+    /// Without a name there is no identity, and everything the daemon
+    /// grants is granted per identity. Taking a stand-in such as "unknown"
+    /// would put every such caller under one name, free to see and remove
+    /// each other's mounts.
+    #[test]
+    fn no_name_is_no_identity() {
+        for content in [
+            "[Application]\nruntime=runtime/x/y/z\n",
+            "[Application]\nname=\n",
+            "[Application]\nname=   \n",
+            "[Runtime]\nname=\n",
+            "",
+        ] {
+            assert_eq!(parse_app_id(content), None, "{content:?}");
+        }
+    }
+
+    /// An application section that names nobody is not rescued by the
+    /// runtime's name: it is a malformed application, not a runtime shell.
+    #[test]
+    fn an_application_without_a_name_does_not_borrow_the_runtime_s() {
+        let content = "[Runtime]\nname=org.fd.Platform\n[Application]\nname=\n";
+        assert_eq!(parse_app_id(content), None);
     }
 
     #[test]

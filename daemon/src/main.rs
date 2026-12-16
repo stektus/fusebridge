@@ -119,8 +119,9 @@ struct MountRecord {
     /// does not.
     key: mountinfo::MountKey,
     unique_id: Option<u64>,
-    /// The fusermount3 child, kept so its zombie is reaped on unmount and so
-    /// its stderr pipe is not closed under it if it is still running.
+    /// The fusermount3 child, kept so its zombie is reaped when the record
+    /// goes (see the `Drop` below) and so its stderr pipe is not closed
+    /// under it if it is still running.
     child: Child,
     /// The daemon's end of the socket fusermount3 reported on. Kept for the
     /// life of the mount: a helper that is still watching it must not see it
@@ -153,6 +154,38 @@ impl MountRecord {
             now.display()
         );
         self.path = now;
+    }
+}
+
+/// However a record goes — unmounted, swept, replaced, taken by a watcher —
+/// its helper is reaped with it, rather than each of those paths having to
+/// remember to.
+impl Drop for MountRecord {
+    fn drop(&mut self) {
+        reap(&mut self.child);
+    }
+}
+
+/// Collect a helper's exit status so it does not stay behind as a zombie.
+///
+/// A mount helper is given no `auto_unmount`, so it exits as soon as it has
+/// handed over the descriptor and is normally done by the time anyone
+/// reaps it. One that is somehow still running is waited for on a thread of
+/// its own rather than here, where the registry lock may be held.
+fn reap(child: &mut Child) {
+    if let Ok(None) = child.try_wait() {
+        let pid = child.id() as libc::pid_t;
+        // `Child` cannot be moved out of a borrowed record, and waiting needs
+        // nothing more than the pid, which stays ours until it is waited for.
+        let spawned = std::thread::Builder::new()
+            .name("reap-helper".into())
+            // SAFETY: waitpid on our own child; no memory is shared.
+            .spawn(move || unsafe {
+                libc::waitpid(pid, std::ptr::null_mut(), 0);
+            });
+        if spawned.is_err() {
+            warn!("cannot reap helper {pid}: no thread to wait on it");
+        }
     }
 }
 
@@ -394,8 +427,7 @@ impl State {
             if !matches!(mountinfo::find(&mounts[&id].path), Ok(None)) {
                 continue;
             }
-            if let Some(mut rec) = mounts.remove(&id) {
-                let _ = rec.child.try_wait();
+            if let Some(rec) = mounts.remove(&id) {
                 info!(
                     "sweep: mount at '{}' (app {}) is gone, dropping record",
                     rec.path.display(),
@@ -414,8 +446,7 @@ impl State {
             .map(|(id, _)| *id)
             .collect();
         for id in replaced {
-            if let Some(mut rec) = mounts.remove(&id) {
-                let _ = rec.child.try_wait();
+            if let Some(rec) = mounts.remove(&id) {
                 info!(
                     "sweep: '{}' (app {}) now holds a mount this daemon did not make, \
                      dropping the stale record",
@@ -1104,11 +1135,7 @@ impl State {
         }
         let record = registry.mounts.remove(&id);
         drop(registry);
-        if let Some(mut rec) = record {
-            // fusermount3 with auto_unmount notices the unmount and exits.
-            std::thread::sleep(Duration::from_millis(100));
-            let _ = rec.child.try_wait();
-        }
+        drop(record);
         info!(
             "unmount OK app={} pid={} mountpoint='{}'",
             caller.app_id,
@@ -1173,8 +1200,7 @@ impl State {
         match mount_now(record) {
             MountNow::Same => {}
             MountNow::Gone => {
-                let mut rec = mounts.remove(&id).unwrap();
-                let _ = rec.child.try_wait();
+                mounts.remove(&id);
                 info!(
                     "unmount app={} mountpoint='{}': already gone, record dropped",
                     caller.app_id,
@@ -1538,5 +1564,64 @@ fn main() {
     );
     loop {
         std::thread::park();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whether `pid` is still in the process table, zombie or not.
+    fn present(pid: u32) -> bool {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+
+    fn gone_within(pid: u32, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        while present(pid) {
+            if Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+
+    /// A helper that has already exited is collected on the spot.
+    #[test]
+    fn a_helper_that_has_exited_is_reaped() {
+        let mut child = Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        // Exited but not waited for: a zombie, still in the table.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .unwrap()
+            .rsplit_once(')')
+            .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
+        {
+            assert!(Instant::now() < deadline, "the helper never exited");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        reap(&mut child);
+        assert!(!present(pid), "the zombie was left behind");
+    }
+
+    /// One that is still running is collected once it is done, without
+    /// anybody having to wait for it in place.
+    #[test]
+    fn a_helper_still_running_is_reaped_when_it_ends() {
+        let mut child = Command::new("sleep").arg("0.3").spawn().unwrap();
+        let pid = child.id();
+        let start = Instant::now();
+        reap(&mut child);
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "reaping waited in place"
+        );
+        drop(child);
+        assert!(
+            gone_within(pid, Duration::from_secs(5)),
+            "the helper stayed behind as a zombie after it ended"
+        );
     }
 }
