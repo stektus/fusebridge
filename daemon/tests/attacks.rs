@@ -1137,6 +1137,261 @@ fn a_component_swap_cannot_redirect_the_mount() {
     );
 }
 
+/// The daemon's `fusermount3` helpers that are mounting right now — not the
+/// ones it runs to unmount, which must be left to finish.
+fn mount_helpers_of(daemon: u32) -> Vec<i32> {
+    let mut helpers = Vec::new();
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{daemon}/task")) else {
+        return helpers;
+    };
+    for task in tasks.flatten() {
+        let Ok(children) = std::fs::read_to_string(task.path().join("children")) else {
+            continue;
+        };
+        for pid in children
+            .split_whitespace()
+            .filter_map(|p| p.parse::<i32>().ok())
+        {
+            let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+            if comm.trim() != "fusermount3" {
+                continue;
+            }
+            // Empty for a moment in the middle of exec, after the name has
+            // changed: look again on the next pass rather than guess.
+            let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            if cmdline.is_empty() || cmdline.split(|b| *b == 0).any(|arg| arg == b"-u") {
+                continue;
+            }
+            helpers.push(pid);
+        }
+    }
+    helpers
+}
+
+/// Stops the daemon's mount helpers as they appear, so a test can decide
+/// when each one gets to go on. `fusermount3` is setuid, but its real uid is
+/// the session user's, and that is what the kernel checks for a signal.
+///
+/// Each helper is stopped at most once: a helper that has been let go is
+/// never caught again, whatever the arming says by then.
+struct Freezer {
+    state: Arc<std::sync::Mutex<FreezerState>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct FreezerState {
+    armed: bool,
+    seen: std::collections::HashSet<i32>,
+    stopped: Vec<i32>,
+}
+
+impl Freezer {
+    fn new(daemon: u32) -> Freezer {
+        let state = Arc::new(std::sync::Mutex::new(FreezerState {
+            armed: true,
+            ..FreezerState::default()
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let (state, stop) = (Arc::clone(&state), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    {
+                        // Held across the check and the signal, so arming
+                        // and thawing never interleave with a catch.
+                        let mut state = state.lock().unwrap();
+                        if state.armed {
+                            for pid in mount_helpers_of(daemon) {
+                                if state.seen.insert(pid) {
+                                    unsafe { libc::kill(pid, libc::SIGSTOP) };
+                                    state.stopped.push(pid);
+                                }
+                            }
+                        }
+                    }
+                    std::thread::yield_now();
+                }
+            })
+        };
+        Freezer {
+            state,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// The helpers caught so far and not yet let go.
+    fn stopped(&self) -> Vec<i32> {
+        self.state.lock().unwrap().stopped.clone()
+    }
+
+    fn arm(&self, on: bool) {
+        self.state.lock().unwrap().armed = on;
+    }
+
+    /// Let every stopped helper go on.
+    fn thaw(&self) {
+        for pid in self.state.lock().unwrap().stopped.drain(..) {
+            unsafe { libc::kill(pid, libc::SIGCONT) };
+        }
+    }
+}
+
+impl Drop for Freezer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        self.thaw();
+    }
+}
+
+/// Whether a process has exited (gone, or a zombie nobody has reaped yet).
+fn has_exited(pid: i32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Err(_) => true,
+        Ok(stat) => stat
+            .rsplit_once(')')
+            .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
+    }
+}
+
+/// While the daemon holds the `/dev/fuse` descriptor of a mount that went
+/// astray, it may start helpers for other requests. If those inherit the
+/// descriptor, letting go of it no longer disconnects the stray mount, the
+/// daemon cannot tell the mount is its own, and leaves it standing.
+///
+/// The same goes for the application's own `_FUSE_COMMFD` socket, which
+/// arrives over D-Bus: a helper holding a copy keeps a refused application
+/// waiting for the end of the stream that tells it so.
+///
+/// Nothing here is left to a race. The test stops the helper of the first
+/// request and renames the directory above the mountpoint, so the mount is
+/// certain to land away from the approved path. Then, in the half second the
+/// daemon spends holding the descriptor and asking that mount whether it is
+/// alive, it sends a dozen ordinary requests and stops their helpers too, so
+/// whatever they inherited stays open for as long as the daemon looks.
+#[test]
+fn a_concurrent_helper_cannot_keep_a_stray_mount_alive() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount3 is unavailable");
+        return;
+    }
+    let fx = Fixture::new("inherit");
+    let daemon = fx.daemon.id();
+    let mut exercised = false;
+
+    for attempt in 0..5 {
+        let parent = fx.mkdir(&format!("a{attempt}"));
+        let moved = fx.root.join(format!("moved{attempt}"));
+        let target = parent.join("m");
+        std::fs::create_dir(&target).unwrap();
+        let others: Vec<PathBuf> = (0..12)
+            .map(|i| fx.mkdir(&format!("other{attempt}-{i}")))
+            .collect();
+
+        let freezer = Freezer::new(daemon);
+        let (fx, target, parent, moved, freezer_ref) = (&fx, &target, &parent, &moved, &freezer);
+        let caught = std::thread::scope(|scope| {
+            let freezer = freezer_ref;
+            let started = Instant::now();
+            let stray = scope.spawn(move || fx.mount(target, &[]));
+
+            // Wait for its helper and hold it before it mounts.
+            let helper = loop {
+                if let Some(&pid) = freezer.stopped().first() {
+                    break Some(pid);
+                }
+                if stray.is_finished() {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_micros(200));
+            };
+            freezer.arm(false);
+            let Some(helper) = helper else {
+                // Done before it could be caught, which a loaded machine
+                // allows: the mount went where it was asked to.
+                if stray.join().unwrap().is_ok() {
+                    let _ = fx.unmount(target);
+                }
+                return false;
+            };
+            std::fs::rename(parent, moved).unwrap();
+            freezer.thaw();
+            while !has_exited(helper) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+
+            // The daemon now waits out its grace period (1 s), takes the
+            // descriptor, and spends up to half a second asking the stray
+            // mount for a sign of life. Requests sent in that stretch fork
+            // helpers while the descriptor is held.
+            freezer.arm(true);
+            std::thread::sleep(Duration::from_millis(950));
+            let requests: Vec<_> = others
+                .iter()
+                .map(|dir| {
+                    let handle = scope.spawn(move || fx.mount(dir, &[]));
+                    std::thread::sleep(Duration::from_millis(40));
+                    handle
+                })
+                .collect();
+
+            let outcome = stray.join().unwrap();
+            let waited = started.elapsed();
+            freezer.arm(false);
+            freezer.thaw();
+            assert!(outcome.is_err(), "a mount that moved away must be refused");
+            // The refused application learns it from end-of-file on its own
+            // socket, as libfuse does. A copy of that socket in another
+            // request's helper keeps the end from coming until the receive
+            // gives up (10 s here). The daemon's own part takes about 1.6 s.
+            assert!(
+                waited < Duration::from_secs(6),
+                "the refused application waited {waited:?} for its socket to close"
+            );
+            for request in requests {
+                let _ = request.join();
+            }
+            true
+        });
+        drop(freezer);
+        if !caught {
+            continue;
+        }
+
+        // Proof that a mount did go astray: either the daemon removed it, or
+        // it is still there. A helper caught after it had already resolved
+        // the old path fails to mount at all, and then nothing was tested.
+        let journal = fx.journal();
+        let stray_path = moved.join("m");
+        let removed = journal.contains(&format!(
+            "removing a mount that landed outside the approved directory: '{}'",
+            stray_path.display()
+        ));
+        let left: Vec<PathBuf> = mounted_under(&fx.root)
+            .into_iter()
+            .filter(|m| m.starts_with(moved))
+            .collect();
+        if !removed && left.is_empty() {
+            continue;
+        }
+        exercised = true;
+        assert!(
+            left.is_empty(),
+            "the stray mount was left standing at {left:?}\ndaemon journal:\n{journal}"
+        );
+        break;
+    }
+    assert!(
+        exercised,
+        "the mount never went astray, so nothing was tested"
+    );
+}
+
 /// An application can stop answering on a filesystem it serves and then ask
 /// for a mount inside it. Resolving that path blocks in the kernel forever,
 /// so a daemon that resolved it in its only thread would never serve anyone

@@ -410,7 +410,7 @@ impl State {
                 Ok(Some(_)) => {}
                 Err(_) => return false,
             }
-            let _ = Command::new(FUSERMOUNT)
+            let _ = helper()
                 .arg("-u")
                 .arg("-z")
                 .arg("--")
@@ -773,7 +773,7 @@ impl State {
         // the window in which a swap could matter.
         let dir_fd = approved.dir.as_raw_fd();
         let theirs_raw = theirs.as_raw_fd();
-        let mut cmd = Command::new(FUSERMOUNT);
+        let mut cmd = helper();
         if !helper_options.is_empty() {
             cmd.arg("-o").arg(helper_options.join(","));
         }
@@ -788,10 +788,7 @@ impl State {
                 if libc::fchdir(dir_fd) == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
-                if libc::fcntl(theirs_raw, libc::F_SETFD, 0) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
+                fdpass::inherit(theirs_raw)
             });
         }
         let mut child = cmd
@@ -1073,7 +1070,7 @@ impl State {
             }
         }
 
-        let mut cmd = Command::new(FUSERMOUNT);
+        let mut cmd = helper();
         cmd.arg("-u");
         if lazy {
             cmd.arg("-z");
@@ -1174,6 +1171,19 @@ impl Bridge {
     fn version(&self) -> String {
         env!("CARGO_PKG_VERSION").into()
     }
+}
+
+/// A `fusermount3` command that starts with no descriptor of the daemon's
+/// beyond standard input, output and error. One that needs a socket lets it
+/// through with `fdpass::inherit` in a `pre_exec` of its own, which runs
+/// after this one.
+fn helper() -> Command {
+    let mut cmd = Command::new(FUSERMOUNT);
+    // SAFETY: a single system call, nothing that could take a lock.
+    unsafe {
+        cmd.pre_exec(|| fdpass::close_on_exec_from(3));
+    }
+    cmd
 }
 
 fn print_usage() {

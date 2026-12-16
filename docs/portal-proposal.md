@@ -284,10 +284,10 @@ The mount table belongs to the whole session, and other programs mount and
 crash whenever they like. Removing the wrong entry would be a worse bug than
 the one being fixed. Two facts narrow the field — the mount did not exist when
 the operation started, and its FUSE connection appeared while the helper ran
-(connection numbers are reused after an abort, so the number alone proves
-nothing) — and one decides it: while the portal holds the descriptor its own
-mount is connected, and letting go disconnects that mount and nothing else in
-the session. So the mount that *changed* is the portal's. A filesystem somebody
+(connection numbers are reused, so compare the number together with the
+inode of the connection's `fusectl` directory — see 6.3) — and one decides
+it: while the portal holds the descriptor its own mount is connected, and
+letting go disconnects that mount and nothing else in the session. So the mount that *changed* is the portal's. A filesystem somebody
 is still serving answers throughout; one that was already disconnected belongs
 to another program whose server died on its own, and cleaning that up is not
 the portal's business.
@@ -354,6 +354,23 @@ the revert path above will meet them.
 
 With all three fixed: 0 failures in 15 runs, then 8 of 8 clean runs on Debian
 and on Ubuntu.
+
+### 6.3 Two more that only appeared under concurrency
+
+4. **The descriptor must not leak into any child.** The decision above assumes
+   the portal is the only holder of the withheld descriptor. A helper started
+   for a concurrent request inherits everything not marked close-on-exec — and
+   a D-Bus library may receive descriptors without `MSG_CMSG_CLOEXEC` (zbus
+   5.19 does). A surviving copy keeps the stray mount connected, so it never
+   changes and is left standing: 5 failures in 5 in a test that stops helpers
+   with `SIGSTOP`, so nothing depends on timing. Mark descriptors close-on-exec
+   where they are made, and start every helper with
+   `close_range(3, ~0, CLOSE_RANGE_CLOEXEC)`.
+5. **A FUSE connection number is the lowest free one**, so a connection that
+   closes during the operation hands its number to the next mount — which may
+   be the stray one, and then a comparison by number calls it old. The inode
+   of the connection's directory under `/sys/fs/fuse/connections` comes from
+   a counter and is not reused: compare by both.
 
 ## 7. `auto_unmount`, and why it decides the signature in section 4
 
