@@ -25,6 +25,48 @@ fn fuse_available() -> bool {
     Path::new("/dev/fuse").exists() && Path::new(FUSERMOUNT).exists()
 }
 
+/// A sandbox with a root of its own and the host's system directories in
+/// it, the shape of a Flatpak one as far as the daemon can tell. `/tmp` is
+/// shared, because the private bus and the scratch directories live there.
+fn sandboxed() -> Command {
+    let mut cmd = Command::new("bwrap");
+    cmd.args([
+        "--unshare-user",
+        "--tmpfs",
+        "/",
+        "--ro-bind",
+        "/usr",
+        "/usr",
+    ])
+    .args([
+        "--ro-bind-try",
+        "/lib",
+        "/lib",
+        "--ro-bind-try",
+        "/lib64",
+        "/lib64",
+    ])
+    .args(["--ro-bind-try", "/bin", "/bin", "--ro-bind", "/etc", "/etc"])
+    .args(["--proc", "/proc", "--dev", "/dev", "--bind", "/tmp", "/tmp"]);
+    let tmp = std::env::temp_dir();
+    if tmp != Path::new("/tmp") {
+        cmd.arg("--bind").arg(&tmp).arg(&tmp);
+    }
+    cmd
+}
+
+/// Whether a second application can be played: `bwrap` able to make a user
+/// namespace, and `gdbus` to talk on the bus. Where they are missing, the
+/// tests that need them say so instead of failing.
+fn sandbox_available() -> bool {
+    sandboxed()
+        .args(["--", "gdbus", "help"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 fn unique_dir(tag: &str) -> PathBuf {
     static COUNTER: AtomicU32 = AtomicU32::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -117,10 +159,10 @@ impl Fixture {
                     fusebridge_proto::OBJECT_PATH,
                     fusebridge_proto::INTERFACE,
                 );
+                // A property anyone may read: every method asks who is
+                // calling, and some fixtures refuse this test process.
                 if let Ok(p) = proxy {
-                    if p.call::<_, _, Vec<(String, String, String, String)>>("ListMounts", &())
-                        .is_ok()
-                    {
+                    if p.get_property::<String>("Version").is_ok() {
                         return;
                     }
                 }
@@ -245,6 +287,37 @@ impl Fixture {
     /// What the daemon logged, for failure messages.
     fn journal(&self) -> String {
         std::fs::read_to_string(&self.log_path).unwrap_or_default()
+    }
+
+    /// Call a method the way the Flatpak application `app_id` would, and
+    /// return what `gdbus` printed, or its error. The call is made from
+    /// inside a sandbox whose root holds a `.flatpak-info` naming that
+    /// application — which is where the daemon looks, through the caller's
+    /// `/proc/<pid>/root` — so the daemon sees a second application, not
+    /// this test process. Check `sandbox_available` first.
+    fn call_as_app(&self, app_id: &str, method: &str, args: &[&str]) -> Result<String, String> {
+        let info = self.tmp.join(format!("{app_id}.flatpak-info"));
+        std::fs::write(&info, format!("[Application]\nname={app_id}\n")).unwrap();
+        let out = sandboxed()
+            .arg("--ro-bind")
+            .arg(&info)
+            .arg("/.flatpak-info")
+            .args(["--", "gdbus", "call", "--session", "--dest"])
+            .arg(fusebridge_proto::BUS_NAME)
+            .arg("--object-path")
+            .arg(fusebridge_proto::OBJECT_PATH)
+            .arg("--method")
+            .arg(format!("{}.{method}", fusebridge_proto::INTERFACE))
+            .args(args)
+            .env("DBUS_SESSION_BUS_ADDRESS", &self.address)
+            .env("LC_ALL", "C")
+            .output()
+            .expect("cannot run bwrap");
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).into_owned())
+        }
     }
 
     fn mkdir(&self, rel: &str) -> PathBuf {
@@ -474,6 +547,14 @@ fn refuses_a_caller_that_is_not_a_flatpak_app() {
 
     let err = fx.mount(&dir, &[]).unwrap_err();
     assert!(err.contains("not a Flatpak application"), "{err}");
+
+    // Nor may it look at what the applications have mounted.
+    let err = fx
+        .proxy()
+        .call::<_, _, Vec<(String, String, String)>>("ListMounts", &())
+        .map_err(|e| error_text(&e))
+        .expect_err("a caller that may not mount may not list either");
+    assert!(err.contains("not a Flatpak application"), "{err}");
 }
 
 // ---------------------------------------------------------------------------
@@ -492,7 +573,7 @@ fn mounts_and_unmounts_a_clean_mountpoint() {
     fx.mount(&dir, &[]).expect("a clean mountpoint must mount");
     assert!(is_mounted(&dir), "the mount must be visible to the host");
 
-    let listed: Vec<(String, String, String, String)> = fx
+    let listed: Vec<(String, String, String)> = fx
         .proxy()
         .call("ListMounts", &())
         .expect("ListMounts must work");
@@ -547,7 +628,7 @@ fn auto_unmount_removes_the_mount_when_the_application_dies() {
     );
 
     // And the daemon has forgotten it, rather than leaving a record behind.
-    let listed: Vec<(String, String, String, String)> = fx
+    let listed: Vec<(String, String, String)> = fx
         .proxy()
         .call("ListMounts", &())
         .expect("ListMounts must work");
@@ -693,6 +774,59 @@ fn bus_supplies_pidfd(conn: &zbus::blocking::Connection) -> bool {
 
 /// A mount the daemon did not create is none of its business, even for a
 /// caller it would otherwise trust.
+/// One application's mounts are its own business: another one is not shown
+/// them, and cannot take them down. The other application here is played by
+/// a sandbox whose `.flatpak-info` names it, which is all the daemon goes by.
+#[test]
+fn another_application_neither_sees_nor_unmounts_a_mount() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount3 is unavailable");
+        return;
+    }
+    if !sandbox_available() {
+        eprintln!("skipping: bwrap with user namespaces, or gdbus, is unavailable");
+        return;
+    }
+    let fx = Fixture::new("other-app");
+    let dir = fx.mkdir("drive");
+    fx.mount(&dir, &[]).expect("the mount must succeed");
+    let path = dir.display().to_string();
+
+    // The owner sees it, with what it is.
+    let own: Vec<(String, String, String)> = fx
+        .proxy()
+        .call("ListMounts", &())
+        .expect("ListMounts must work");
+    assert_eq!(own.len(), 1, "{own:?}");
+    assert_eq!(own[0].0, path);
+    assert!(own[0].1.starts_with("fuse"), "{own:?}");
+
+    // The other application is answered, and shown nothing.
+    let theirs = fx
+        .call_as_app("org.example.Other", "ListMounts", &[])
+        .expect("another application may list its own mounts");
+    assert!(
+        !theirs.contains(&path),
+        "another application was shown this one's mount: {theirs}"
+    );
+    assert!(theirs.contains("[]"), "unexpected listing: {theirs}");
+
+    // Nor can it take the mount away.
+    let err = fx
+        .call_as_app("org.example.Other", "Unmount", &[&path, "false"])
+        .expect_err("another application must not unmount it");
+    assert!(err.contains("belongs to a different application"), "{err}");
+    assert!(
+        is_mounted(&dir),
+        "the mount was taken away by another application"
+    );
+    let journal = fx.journal();
+    assert!(
+        journal.contains("DENY unmount app=org.example.Other"),
+        "the daemon did not see the second application as itself:\n{journal}"
+    );
+}
+
 #[test]
 fn refuses_to_unmount_a_mount_it_did_not_create() {
     if !fuse_available() {
@@ -912,7 +1046,7 @@ fn moving_a_mount_does_not_free_its_place_in_the_ration() {
     fx.mount(&second, &[]).expect("the second mount");
     let third = fx.mkdir("third");
     let refused = fx.mount(&third, &[]);
-    let still_listed: Vec<(String, String, String, String)> = fx
+    let still_listed: Vec<(String, String, String)> = fx
         .proxy()
         .call("ListMounts", &())
         .expect("ListMounts must work");
@@ -1079,7 +1213,7 @@ fn auto_unmount_holds_for_an_application_that_dies_at_once() {
         );
     }
 
-    let listed: Vec<(String, String, String, String)> =
+    let listed: Vec<(String, String, String)> =
         proxy.call("ListMounts", &()).expect("ListMounts must work");
     assert!(
         listed.is_empty(),
@@ -1735,7 +1869,7 @@ fn a_mount_covered_by_an_unresponsive_one_does_not_wedge_the_daemon() {
         std::thread::spawn(move || {
             let _ = sender.send(
                 proxy
-                    .call::<_, _, Vec<(String, String, String, String)>>("ListMounts", &())
+                    .call::<_, _, Vec<(String, String, String)>>("ListMounts", &())
                     .map_err(|e| error_text(&e)),
             );
         });
@@ -1783,7 +1917,7 @@ fn several_applications_can_mount_at_once() {
     for dir in &dirs {
         assert!(is_mounted(dir), "{} is not mounted", dir.display());
     }
-    let listed: Vec<(String, String, String, String)> = fx
+    let listed: Vec<(String, String, String)> = fx
         .proxy()
         .call("ListMounts", &())
         .expect("ListMounts must work");

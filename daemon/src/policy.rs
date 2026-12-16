@@ -364,6 +364,13 @@ pub fn may_unmount(record_app: &str, caller_app: &str) -> bool {
     record_app == caller_app
 }
 
+/// Whether `caller_app` may see a mount recorded for `record_app` in a
+/// listing. The same rule as for unmounting: a mount, and where it comes
+/// from, are its application's business alone.
+pub fn may_list(record_app: &str, caller_app: &str) -> bool {
+    may_unmount(record_app, caller_app)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -577,6 +584,13 @@ mod tests {
     fn unmount_is_restricted_to_the_owning_app() {
         assert!(may_unmount("org.example.App", "org.example.App"));
         assert!(!may_unmount("org.example.App", "org.evil.Other"));
+    }
+
+    #[test]
+    fn a_listing_shows_only_the_caller_s_own_mounts() {
+        assert!(may_list("org.example.App", "org.example.App"));
+        assert!(!may_list("org.example.App", "org.evil.Other"));
+        assert!(!may_list("org.example.App", "(unsandboxed)"));
     }
 
     #[test]

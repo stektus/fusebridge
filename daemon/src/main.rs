@@ -1179,22 +1179,29 @@ impl State {
         Ok(Some(id))
     }
 
-    /// List active mounts as (mountpoint, app_id, fstype, source).
-    fn list_mounts(&self) -> Vec<(String, String, String, String)> {
+    /// The caller's own live mounts, as (mountpoint, fstype, source).
+    ///
+    /// Only its own: the source names what an application mounted — a
+    /// remote, a host, an account — and which applications are running and
+    /// what they hold is nobody else's business. The caller is identified
+    /// exactly as for a mount, before the registry is locked, and a caller
+    /// that could not mount gets no listing either.
+    fn list_mounts(&self, sender: String) -> zbus::fdo::Result<Vec<(String, String, String)>> {
+        let caller = self.identify_caller(&sender)?;
         let mut registry = self.registry.lock().unwrap();
         self.sweep_stale(&mut registry);
-        registry
+        Ok(registry
             .mounts
             .values()
+            .filter(|r| policy::may_list(&r.app_id, &caller.app_id))
             .map(|r| {
                 (
                     r.path.display().to_string(),
-                    r.app_id.clone(),
                     r.fstype.clone(),
                     r.source.clone(),
                 )
             })
-            .collect()
+            .collect())
     }
 }
 
@@ -1232,9 +1239,13 @@ impl Bridge {
         blocking::unblock(move || state.unmount(mountpoint, lazy, sender)).await
     }
 
-    async fn list_mounts(&self) -> Vec<(String, String, String, String)> {
+    async fn list_mounts(
+        &self,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<Vec<(String, String, String)>> {
+        let sender = sender_of(&header)?;
         let state = Arc::clone(&self.state);
-        blocking::unblock(move || state.list_mounts()).await
+        blocking::unblock(move || state.list_mounts(sender)).await
     }
 
     #[zbus(property)]
