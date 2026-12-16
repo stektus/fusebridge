@@ -1,6 +1,16 @@
 //! Minimal /proc/self/mountinfo parser — just enough to locate a mount
 //! entry by mountpoint and check its filesystem type.
+//!
+//! The table is bytes, not text. The kernel escapes only space, tab, newline
+//! and backslash; every other byte of a path goes out as it is, so one
+//! directory anywhere in the session whose name is not UTF-8 makes the whole
+//! file invalid UTF-8. Reading it as a string then fails for every caller —
+//! and an application that can rename a directory under its own mount root
+//! can arrange that at will, which used to stop every request from every
+//! application. So paths stay bytes from end to end here.
 
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,6 +21,8 @@ pub struct MountEntry {
     /// seen before. Use [`MountEntry::key`] to compare across time.
     pub id: String,
     pub mount_point: PathBuf,
+    /// Text for matching and for the journal. Not a path, so a byte that is
+    /// not UTF-8 can be replaced here without confusing anything.
     pub fstype: String,
     pub source: String,
     /// The mounted filesystem's device, as `major:minor`. For FUSE the minor
@@ -19,59 +31,79 @@ pub struct MountEntry {
     pub dev: String,
 }
 
+/// How a mount is recognised again in a later reading: its id together
+/// with where it sits. The id alone is not enough — it is recycled — and the
+/// place is kept as the path itself, not as text, so two places whose names
+/// differ only in bytes that are not UTF-8 are not taken for one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MountKey {
+    id: String,
+    mount_point: PathBuf,
+}
+
 impl MountEntry {
-    /// How this mount is recognised again in a later reading. The id alone
-    /// is not enough — it is recycled — so it is paired with where the mount
-    /// sits. A recycled id somewhere new is then correctly a different
-    /// mount, which is the case that matters when deciding whether a mount
-    /// appeared during an operation.
-    pub fn key(&self) -> String {
-        format!("{}@{}", self.id, self.mount_point.display())
+    /// A recycled id somewhere new is then correctly a different mount,
+    /// which is the case that matters when deciding whether a mount appeared
+    /// during an operation.
+    pub fn key(&self) -> MountKey {
+        MountKey {
+            id: self.id.clone(),
+            mount_point: self.mount_point.clone(),
+        }
     }
 }
 
-/// Unescape the octal sequences mountinfo uses for special characters
-/// (\040 space, \011 tab, \012 newline, \134 backslash).
-fn unescape(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+/// Undo the octal escapes mountinfo uses for special characters (\040
+/// space, \011 tab, \012 newline, \134 backslash). Anything that is not a
+/// complete escape is kept as it stands.
+fn unescape(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 3 < bytes.len() {
-            let oct = &s[i + 1..i + 4];
-            if let Ok(v) = u8::from_str_radix(oct, 8) {
-                out.push(v);
-                i += 4;
-                continue;
+    while i < s.len() {
+        if s[i] == b'\\' {
+            if let Some(&[a, b, c]) = s.get(i + 1..i + 4) {
+                if [a, b, c].iter().all(|d| (b'0'..=b'7').contains(d)) {
+                    let v =
+                        u16::from(a - b'0') * 64 + u16::from(b - b'0') * 8 + u16::from(c - b'0');
+                    if let Ok(v) = u8::try_from(v) {
+                        out.push(v);
+                        i += 4;
+                        continue;
+                    }
+                }
             }
         }
-        out.push(bytes[i]);
+        out.push(s[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
+}
+
+fn text(field: &[u8]) -> String {
+    String::from_utf8_lossy(field).into_owned()
 }
 
 /// Parse mountinfo content. Lines that do not conform are skipped.
-pub fn parse(content: &str) -> Vec<MountEntry> {
+pub fn parse(content: &[u8]) -> Vec<MountEntry> {
     let mut entries = Vec::new();
-    for line in content.lines() {
-        let fields: Vec<&str> = line.split(' ').collect();
+    for line in content.split(|&b| b == b'\n') {
+        let fields: Vec<&[u8]> = line.split(|&b| b == b' ').collect();
         // Format: id parent maj:min root mountpoint mntopts [optional...] - fstype source superopts
         if fields.len() < 10 {
             continue;
         }
-        let Some(sep) = fields.iter().position(|f| *f == "-") else {
+        let Some(sep) = fields.iter().position(|f| *f == b"-") else {
             continue;
         };
         if sep < 6 || sep + 2 >= fields.len() {
             continue;
         }
         entries.push(MountEntry {
-            id: fields[0].to_string(),
-            mount_point: PathBuf::from(unescape(fields[4])),
-            fstype: fields[sep + 1].to_string(),
-            source: unescape(fields[sep + 2]),
-            dev: fields[2].to_string(),
+            id: text(fields[0]),
+            mount_point: PathBuf::from(OsStr::from_bytes(&unescape(fields[4]))),
+            fstype: text(fields[sep + 1]),
+            source: text(&unescape(fields[sep + 2])),
+            dev: text(fields[2]),
         });
     }
     entries
@@ -84,8 +116,8 @@ pub fn parse(content: &str) -> Vec<MountEntry> {
 /// session can leave a reading without an entry that was there throughout.
 /// Callers must therefore treat a single "not there" as a maybe: see how
 /// `sweep_stale` asks twice before forgetting a mount it is responsible for.
-fn read_table() -> std::io::Result<String> {
-    std::fs::read_to_string("/proc/self/mountinfo")
+fn read_table() -> std::io::Result<Vec<u8>> {
+    std::fs::read("/proc/self/mountinfo")
 }
 
 /// Every FUSE mount in the live mount table.
@@ -187,7 +219,7 @@ pub fn unique_mount_id(path: &Path) -> Option<u64> {
 pub fn could_be_from_this_operation(
     entry: &MountEntry,
     approved: &Path,
-    before: &std::collections::HashSet<String>,
+    before: &std::collections::HashSet<MountKey>,
     connections: Option<&std::collections::HashSet<String>>,
 ) -> bool {
     entry.mount_point != approved
@@ -211,7 +243,7 @@ mod tests {
     #[test]
     fn parses_regular_line() {
         let line = "36 35 98:0 / /mnt/data rw,noatime master:1 - ext4 /dev/sda1 rw";
-        let e = &parse(line)[0];
+        let e = &parse(line.as_bytes())[0];
         assert_eq!(e.mount_point, PathBuf::from("/mnt/data"));
         assert_eq!(e.fstype, "ext4");
         assert_eq!(e.source, "/dev/sda1");
@@ -220,7 +252,7 @@ mod tests {
     #[test]
     fn parses_fuse_line_with_escaped_space() {
         let line = "1210 32 0:70 / /home/u/Cloud\\040Drives/d rw,nosuid,nodev - fuse.rclone :local: rw,user_id=1000";
-        let e = &parse(line)[0];
+        let e = &parse(line.as_bytes())[0];
         assert_eq!(e.mount_point, PathBuf::from("/home/u/Cloud Drives/d"));
         assert_eq!(e.fstype, "fuse.rclone");
         assert_eq!(e.source, ":local:");
@@ -231,7 +263,7 @@ mod tests {
         let content = "garbage line\n\
             36 35 98:0 / /m rw - ext4 /dev/sda1 rw\n\
             37 36 0:70 / /m rw - fuse.rclone :local: rw\n";
-        let entries = parse(content);
+        let entries = parse(content.as_bytes());
         assert_eq!(entries.len(), 2);
         let top = entries
             .into_iter()
@@ -242,9 +274,54 @@ mod tests {
 
     #[test]
     fn unescapes_backslash() {
-        assert_eq!(unescape("a\\134b"), "a\\b");
-        assert_eq!(unescape("no_escapes"), "no_escapes");
-        assert_eq!(unescape("trail\\"), "trail\\");
+        assert_eq!(unescape(b"a\\134b"), b"a\\b");
+        assert_eq!(unescape(b"no_escapes"), b"no_escapes");
+        assert_eq!(unescape(b"trail\\"), b"trail\\");
+    }
+
+    /// Escapes decode to bytes, not to characters, and anything that is not
+    /// a complete escape is left alone — including a multi-byte character
+    /// right after a backslash, which slicing a `str` by byte offsets would
+    /// have split.
+    #[test]
+    fn unescapes_bytes_and_leaves_the_rest_alone() {
+        assert_eq!(unescape(b"\\377"), [0xff]);
+        assert_eq!(unescape(b"a\\040b"), b"a b");
+        // 0o400 does not fit a byte: not an escape.
+        assert_eq!(unescape(b"\\400"), b"\\400");
+        // Too short, or not octal.
+        assert_eq!(unescape(b"x\\12"), b"x\\12");
+        assert_eq!(unescape(b"\\9ab"), b"\\9ab");
+        let odd = "\\abя".as_bytes();
+        assert_eq!(unescape(odd), odd);
+    }
+
+    /// The kernel writes a name that is not UTF-8 into the table as raw
+    /// bytes. Such a line must not cost the reader the rest of the table, and
+    /// its path must come back byte for byte.
+    #[test]
+    fn a_path_that_is_not_utf8_is_read_byte_for_byte() {
+        let content: &[u8] = b"36 35 98:0 / /m rw - ext4 /dev/sda1 rw\n\
+            1210 32 0:70 / /home/u/\xff/d rw,nosuid - fuse.x src rw\n\
+            1211 32 0:71 / /home/u/after rw,nosuid - fuse.y src rw\n";
+        let entries = parse(content);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(
+            entries[1].mount_point.as_os_str().as_bytes(),
+            b"/home/u/\xff/d"
+        );
+        assert_eq!(entries[1].fstype, "fuse.x");
+        assert_eq!(entries[2].mount_point, PathBuf::from("/home/u/after"));
+    }
+
+    /// Two places whose names differ only in bytes that are not UTF-8 are
+    /// two places. Keyed by displayed text, both would read as U+FFFD.
+    #[test]
+    fn places_that_differ_only_outside_utf8_have_different_keys() {
+        let content: &[u8] = b"7 1 0:1 / /r/\xff rw - fuse.x s rw\n\
+            7 1 0:1 / /r/\xfe rw - fuse.x s rw\n";
+        let entries = parse(content);
+        assert_ne!(entries[0].key(), entries[1].key());
     }
 
     fn entry(id: &str, dev: &str, at: &str) -> MountEntry {
@@ -293,7 +370,7 @@ mod tests {
     #[test]
     fn the_approved_mount_and_pre_existing_mounts_are_never_candidates() {
         let approved = Path::new("/root/a/.ssh");
-        let before: std::collections::HashSet<String> =
+        let before: std::collections::HashSet<MountKey> =
             [entry("7", "0:157", "/somewhere/else").key()]
                 .into_iter()
                 .collect();
@@ -321,9 +398,10 @@ mod tests {
     #[test]
     fn a_recycled_mount_id_somewhere_new_is_still_a_new_mount() {
         let approved = Path::new("/root/a/.ssh");
-        let before: std::collections::HashSet<String> = [entry("7", "0:157", "/gone/by/now").key()]
-            .into_iter()
-            .collect();
+        let before: std::collections::HashSet<MountKey> =
+            [entry("7", "0:157", "/gone/by/now").key()]
+                .into_iter()
+                .collect();
 
         assert!(could_be_from_this_operation(
             &entry("7", "0:157", "/victim/.ssh"),

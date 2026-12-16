@@ -82,11 +82,11 @@ struct MountRecord {
     ///
     /// Two forms, because the reliable one is not everywhere. `unique_id` is
     /// the kernel's non-recycled mount id (Linux 6.8), which settles the
-    /// question outright. `key` is `id@mountpoint` from the table, which is
+    /// question outright. `key` is the id and place from the table, which is
     /// all an older kernel offers and which recognises a replacement only
     /// when the recycled number happens to differ — measured, it usually
     /// does not.
-    key: String,
+    key: mountinfo::MountKey,
     unique_id: Option<u64>,
     /// The fusermount3 child, kept so its zombie is reaped on unmount and so
     /// its stderr pipe is not closed under it if it is still running.
@@ -362,7 +362,7 @@ impl State {
     /// decides.
     fn misplaced_candidates(
         &self,
-        before: &HashSet<String>,
+        before: &HashSet<mountinfo::MountKey>,
         ours: Option<&HashSet<String>>,
         approved: &Path,
     ) -> Vec<PathBuf> {
@@ -389,7 +389,7 @@ impl State {
     /// anything slows the path down.
     fn watch_for_misplaced(
         &self,
-        before: &HashSet<String>,
+        before: &HashSet<mountinfo::MountKey>,
         ours: Option<&HashSet<String>>,
         approved: &Path,
     ) -> Vec<PathBuf> {
@@ -679,7 +679,7 @@ impl State {
         // operation creates can be named afterwards — and with them, wherever
         // its mount actually landed.
         let connections_before = mountinfo::fuse_connections().unwrap_or(None);
-        let mounts_before: HashSet<String> = mountinfo::fuse_mounts()
+        let mounts_before: HashSet<mountinfo::MountKey> = mountinfo::fuse_mounts()
             .map_err(|e| zbus::fdo::Error::Failed(format!("cannot read mountinfo: {e}")))?
             .iter()
             .map(mountinfo::MountEntry::key)

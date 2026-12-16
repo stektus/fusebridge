@@ -335,15 +335,21 @@ fn recv_fd(sock: RawFd) -> Option<RawFd> {
 }
 
 /// Mountpoints under `dir`, deepest first, from the live mount table.
+///
+/// Read as bytes: tests run side by side in one process, and one of them
+/// deliberately puts a name that is not UTF-8 into the table. Read as text,
+/// every other test would see no mounts at all while it does.
 fn mounted_under(dir: &Path) -> Vec<PathBuf> {
-    let Ok(content) = std::fs::read_to_string("/proc/self/mountinfo") else {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(content) = std::fs::read("/proc/self/mountinfo") else {
         return Vec::new();
     };
     let mut found: Vec<PathBuf> = content
-        .lines()
+        .split(|&b| b == b'\n')
         .filter_map(|line| {
-            let fields: Vec<&str> = line.split(' ').collect();
-            fields.get(4).map(|f| PathBuf::from(unescape(f)))
+            line.split(|&b| b == b' ')
+                .nth(4)
+                .map(|f| PathBuf::from(std::ffi::OsStr::from_bytes(&unescape(f))))
         })
         .filter(|p| p.starts_with(dir))
         .collect();
@@ -351,22 +357,27 @@ fn mounted_under(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
-fn unescape(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+fn unescape(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 3 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 4], 8) {
-                out.push(v);
-                i += 4;
-                continue;
+    while i < s.len() {
+        if s[i] == b'\\' {
+            if let Some(&[a, b, c]) = s.get(i + 1..i + 4) {
+                if [a, b, c].iter().all(|d| (b'0'..=b'7').contains(d)) {
+                    let v =
+                        u16::from(a - b'0') * 64 + u16::from(b - b'0') * 8 + u16::from(c - b'0');
+                    if let Ok(v) = u8::try_from(v) {
+                        out.push(v);
+                        i += 4;
+                        continue;
+                    }
+                }
             }
         }
-        out.push(bytes[i]);
+        out.push(s[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 fn is_mounted(path: &Path) -> bool {
@@ -809,6 +820,50 @@ fn enforces_the_mount_limit() {
     });
     fx.unmount(&c)
         .unwrap_or_else(|e| panic!("unmount c: {e}\ndaemon journal:\n{}", fx.journal()));
+}
+
+/// A name that is not UTF-8 anywhere in the mount table must not stop the
+/// daemon serving anyone.
+///
+/// The kernel writes such a name into mountinfo as raw bytes, and an
+/// application needs no privilege to produce one: the directory a mount sits
+/// on cannot be renamed, but its parent can, and the mount travels with it.
+/// The daemon used to read the table as a string, so from that moment every
+/// request from every application failed with "cannot read mountinfo".
+#[test]
+fn a_name_that_is_not_utf8_in_the_mount_table_does_not_stop_the_daemon() {
+    use std::os::unix::ffi::OsStrExt;
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount3 is unavailable");
+        return;
+    }
+    let fx = Fixture::new("non-utf8");
+    let first = fx.mkdir("p/m");
+    fx.mount(&first, &[]).expect("the first mount");
+
+    let parent = fx.root.join("p");
+    let renamed = fx.root.join(std::ffi::OsStr::from_bytes(b"\xff"));
+    std::fs::rename(&parent, &renamed).expect("the parent of a mountpoint can be renamed");
+    assert!(
+        is_mounted(&renamed.join("m")),
+        "the mount must have travelled with its parent"
+    );
+
+    let second = fx.mkdir("second");
+    let result = fx.mount(&second, &[]);
+    // Put the name back before asserting anything: this mount table is the
+    // host's, shared with every other test and program.
+    std::fs::rename(&renamed, &parent).expect("rename back");
+
+    result.unwrap_or_else(|e| {
+        panic!(
+            "another mount must still work: {e}\ndaemon journal:\n{}",
+            fx.journal()
+        )
+    });
+    assert!(is_mounted(&second));
+    fx.unmount(&second)
+        .unwrap_or_else(|e| panic!("unmount: {e}\ndaemon journal:\n{}", fx.journal()));
 }
 
 /// Atomically swap two directory entries, whatever their types.
