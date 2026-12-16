@@ -176,6 +176,29 @@ pub fn is_ours(before: Liveness, after: Liveness) -> bool {
     before != Liveness::Disconnected && after == Liveness::Disconnected
 }
 
+/// Whether a failed request means the connection behind a mount is gone for
+/// good, which the kernel says in more than one way:
+///
+/// * `ENOTCONN` — the connection was set up and then lost: its server closed
+///   `/dev/fuse` or died.
+/// * `ECONNREFUSED` — it never got past INIT: the descriptor was closed
+///   before anyone answered INIT, or INIT was answered with an error. This
+///   is what a misplaced mount looks like once the daemon has dropped the
+///   descriptor it withheld (measured on CachyOS's 7.3.7 kernel, every time).
+///   Kernels that test for the lost connection first, 6.18 among them, say
+///   `ENOTCONN` there instead.
+/// * `ECONNABORTED` — requests cut off when the connection was aborted, as
+///   through the `abort` file in fusectl.
+///
+/// A server can also return any of these on purpose. That only ever makes
+/// its own mount look dead, which is no more than it could do by exiting.
+fn means_disconnected(errno: i32) -> bool {
+    matches!(
+        errno,
+        libc::ENOTCONN | libc::ECONNREFUSED | libc::ECONNABORTED
+    )
+}
+
 /// Ask a mount whether it is still connected, without being able to hang on
 /// the answer: a mount with no one serving it never replies at all.
 pub fn liveness_within(path: &Path, timeout: Duration) -> Liveness {
@@ -184,7 +207,7 @@ pub fn liveness_within(path: &Path, timeout: Duration) -> Liveness {
     STUCK_CHECKS.fetch_add(1, Ordering::Relaxed);
     std::thread::spawn(move || {
         let answer = match std::fs::metadata(&owned) {
-            Err(e) if e.raw_os_error() == Some(libc::ENOTCONN) => Liveness::Disconnected,
+            Err(e) if e.raw_os_error().is_some_and(means_disconnected) => Liveness::Disconnected,
             _ => Liveness::Answering,
         };
         STUCK_CHECKS.fetch_sub(1, Ordering::Relaxed);
@@ -444,5 +467,68 @@ mod tests {
         assert!(!is_ours(Answering, Silent));
         assert!(!is_ours(Disconnected, Answering));
         assert!(!is_ours(Disconnected, Silent));
+    }
+
+    #[test]
+    fn every_way_a_connection_reports_its_end_reads_as_disconnected() {
+        assert!(means_disconnected(libc::ENOTCONN));
+        assert!(means_disconnected(libc::ECONNREFUSED));
+        assert!(means_disconnected(libc::ECONNABORTED));
+
+        // A filesystem that is being served can fail like this all day.
+        assert!(!means_disconnected(libc::ENOENT));
+        assert!(!means_disconnected(libc::EACCES));
+        assert!(!means_disconnected(libc::EIO));
+        assert!(!means_disconnected(libc::EINTR));
+    }
+
+    /// A misplaced mount is left with a connection that never got past INIT:
+    /// the daemon holds the descriptor, nobody reads from it, and then it is
+    /// closed. That mount has to read as disconnected, or the daemon decides
+    /// it is somebody else's and leaves it standing where the attacker put
+    /// it. Measured on Linux 7.3.7: it fails with ECONNREFUSED, not ENOTCONN.
+    #[test]
+    fn a_mount_that_never_initialised_reads_as_disconnected() {
+        use std::os::fd::AsFd;
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        if !Path::new("/dev/fuse").exists() || !Path::new(crate::FUSERMOUNT).exists() {
+            eprintln!("skipping: /dev/fuse or fusermount3 is unavailable");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("fb-liveness-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (ours, theirs) = crate::fdpass::socketpair().unwrap();
+        let theirs_raw = theirs.as_raw_fd();
+        let mut cmd = Command::new(crate::FUSERMOUNT);
+        cmd.arg("--")
+            .arg(&dir)
+            .env("_FUSE_COMMFD", theirs_raw.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::fcntl(theirs_raw, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        drop(theirs);
+        let fuse_fd = crate::fdpass::recv_fd(ours.as_fd()).unwrap();
+        let _ = child.wait();
+        assert!(fuse_fd.is_some(), "fusermount3 sent no descriptor");
+        drop(fuse_fd);
+
+        let state = liveness_within(&dir, Duration::from_secs(2));
+        let _ = Command::new(crate::FUSERMOUNT)
+            .args(["-u", "-z", "--"])
+            .arg(&dir)
+            .status();
+        let _ = std::fs::remove_dir(&dir);
+        assert_eq!(state, Liveness::Disconnected);
     }
 }

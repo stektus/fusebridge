@@ -18,7 +18,8 @@
 //! descriptor first removes what such a mount would be worth: it is only
 //! handed to the application once the mount is confirmed to be on the
 //! approved directory, and otherwise closed, which leaves the stray mount
-//! dead (ENOTCONN) and serving nobody until it is removed.
+//! dead (every request fails with a connection error) and serving nobody
+//! until it is removed.
 
 mod fdpass;
 mod flatpak;
@@ -832,7 +833,7 @@ impl State {
 
         // Take the descriptor whatever happened. Holding it is what makes a
         // misplaced mount worthless: dropping it aborts the connection, so
-        // the mount answers ENOTCONN instead of whatever the app would serve.
+        // the mount fails every request instead of serving what the app would.
         let fuse_fd = fdpass::recv_fd(ours.as_fd()).unwrap_or_default();
         // `None` all the way through means the kernel is not publishing its
         // connection list, so this narrowing is unavailable rather than empty.

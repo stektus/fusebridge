@@ -275,8 +275,8 @@ descriptor, confirms the mount landed on the approved directory, and only then
 passes it on. Otherwise it closes it, which aborts the connection: a mount that
 landed somewhere else is dead from the moment it exists, serves nothing to
 anybody, and is then removed. The attack degrades from "shadow `~/.ssh` with a
-filesystem you control" to "make a directory answer `ENOTCONN` for a few
-milliseconds".
+filesystem you control" to "make a directory fail with a connection error for
+a few milliseconds".
 
 ### 6.1 Removing the stray mount is harder than it looks
 
@@ -296,6 +296,11 @@ That last distinction was missing in my first version, and its absence was a
 bug: a crashed filesystem elsewhere in the session, appearing during a request,
 matched everything the service then looked at — including, on this machine, a
 crashed `xdg-document-portal` mount.
+
+Nor is "disconnected" one error. A mount whose descriptor was closed before
+anybody answered INIT — the stray mount exactly — fails with `ECONNREFUSED` on
+CachyOS's 7.3.7 kernel, not the `ENOTCONN` of a server that died later; reading only the
+latter left every stray mount standing.
 
 ### 6.3 Upstream found the same thing, and has fixed half of it
 

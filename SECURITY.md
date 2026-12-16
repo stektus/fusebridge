@@ -213,8 +213,8 @@ descriptor, confirms the mount is on the approved directory, and only then
 passes it on. Otherwise it closes the descriptor, which aborts the
 connection — the misplaced mount is dead from the moment it exists, serves
 nothing to anyone, and is then removed. The attack degrades from "shadow
-`~/.ssh` with a filesystem you control" to "make a directory answer ENOTCONN
-for a moment".
+`~/.ssh` with a filesystem you control" to "make a directory fail with a
+connection error for a moment".
 
 Recognising which mount to remove is the delicate part, because the mount
 table belongs to the whole session and other programs mount and crash
@@ -248,6 +248,15 @@ business. Both are left alone.
 That last distinction was not there at first, and its absence was a bug: a
 crashed filesystem elsewhere in the session, appearing during a request,
 matched everything the daemon then looked at.
+
+"Disconnected" is not one error, either. A connection that was set up and
+then lost fails with `ENOTCONN`; one dropped before anybody answered INIT —
+which is exactly what a withheld descriptor leaves behind — fails with
+`ECONNREFUSED` on CachyOS's 7.3.7 kernel (measured every time; kernels that
+test for the lost connection first, 6.18 among them, say `ENOTCONN`). Reading only `ENOTCONN` took every
+stray mount for somebody else's live one and left it standing: the redirect
+attack in the suite caught that in 7 runs of 40 after a kernel upgrade, and
+in none of 40 once both errors count, along with `ECONNABORTED`.
 
 Note where that argument is needed and where it is not. Reasoning about
 which mount in the session is the daemon's only arises on the revert path,

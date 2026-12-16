@@ -157,7 +157,7 @@ only once the mount is confirmed to sit on the approved directory. Otherwise
 it is closed, which aborts the connection — a mount that landed somewhere
 else is dead on arrival, serves nothing to anybody, and is then removed. The
 attack turns from "shadow `~/.ssh` with a filesystem you control" into "make
-a directory answer ENOTCONN for a moment".
+a directory fail with a connection error for a moment".
 
 **Upstream found the same race, and has fixed half of it.** libfuse's
 maintainer describes the identical attack in commit `bad8b22c9` (11 June

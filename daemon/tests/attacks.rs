@@ -5,8 +5,8 @@
 //! pair, `_FUSE_COMMFD`, and the `/dev/fuse` descriptor coming back — but
 //! nothing serves the filesystem afterwards. The received descriptor is
 //! closed immediately, which aborts the connection, so a mount left behind
-//! by a failing test returns ENOTCONN instead of hanging anything that
-//! walks into it.
+//! by a failing test returns a connection error instead of hanging
+//! anything that walks into it.
 
 use std::io::{BufRead, BufReader};
 use std::os::fd::{BorrowedFd, FromRawFd, OwnedFd, RawFd};
