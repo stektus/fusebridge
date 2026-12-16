@@ -144,24 +144,57 @@ pub fn fusectl_mounted() -> bool {
         .unwrap_or(false)
 }
 
-/// The FUSE connections the kernel currently has open, by number.
+/// One FUSE connection as `fusectl` publishes it.
+///
+/// The number is the minor of the connection's anonymous device, the same
+/// one a mount entry shows as `dev`, and the kernel hands it out again the
+/// moment it is free — always the lowest free one, so it comes straight
+/// back. The inode of the connection's directory comes from `get_next_ino()`
+/// and does not (measured: the same number four times running, a different
+/// inode each time). Together they name a connection rather than a slot.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Connection {
+    pub dev: String,
+    ino: u64,
+}
+
+/// The FUSE connections the kernel currently has open.
 ///
 /// A connection appears here the moment `fusermount3` opens `/dev/fuse` and
-/// mounts, so comparing this before and after an operation names exactly the
+/// mounts, so comparing this before and after an operation names the
 /// connection the daemon caused — and `dev` on a mount entry ties that
 /// connection to the mountpoint it ended up on, wherever that turned out
 /// to be. `None` when the list is not being published at all.
-pub fn fuse_connections() -> std::io::Result<Option<std::collections::HashSet<String>>> {
+pub fn fuse_connections() -> std::io::Result<Option<std::collections::HashSet<Connection>>> {
+    use std::os::unix::fs::DirEntryExt;
     if !fusectl_mounted() {
         return Ok(None);
     }
-    let mut ids = std::collections::HashSet::new();
+    let mut connections = std::collections::HashSet::new();
     for entry in std::fs::read_dir("/sys/fs/fuse/connections")? {
-        if let Some(name) = entry?.file_name().to_str() {
-            ids.insert(format!("0:{name}"));
+        let entry = entry?;
+        if let Some(name) = entry.file_name().to_str() {
+            connections.insert(Connection {
+                dev: format!("0:{name}"),
+                ino: entry.ino(),
+            });
         }
     }
-    Ok(Some(ids))
+    Ok(Some(connections))
+}
+
+/// The device numbers of the connections in `now` that were not open in
+/// `before`.
+///
+/// Compared by connection, not by number: a connection that closed during
+/// the operation frees its number, the next mount gets it — and if that
+/// mount is the one that went astray, a comparison by number calls it old
+/// and the daemon never looks at it again.
+pub fn new_connections(
+    before: &std::collections::HashSet<Connection>,
+    now: &std::collections::HashSet<Connection>,
+) -> std::collections::HashSet<String> {
+    now.difference(before).map(|c| c.dev.clone()).collect()
 }
 
 /// The kernel's non-recycled identifier for the mount that `path` is on.
@@ -239,6 +272,105 @@ pub fn find(mount_point: &Path) -> std::io::Result<Option<MountEntry>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn connection(dev: &str, ino: u64) -> Connection {
+        Connection {
+            dev: dev.into(),
+            ino,
+        }
+    }
+
+    #[test]
+    fn a_reused_connection_number_is_a_new_connection() {
+        let before = [connection("0:154", 10), connection("0:96", 3)].into();
+        let now = [
+            connection("0:154", 11),
+            connection("0:96", 3),
+            connection("0:155", 12),
+        ]
+        .into();
+        let new = new_connections(&before, &now);
+        assert_eq!(new, ["0:154".to_string(), "0:155".to_string()].into());
+    }
+
+    /// What the kernel actually does: unmount a FUSE filesystem, mount
+    /// another, and the new connection gets the old one's number.
+    #[test]
+    fn the_kernel_reuses_a_connection_number_and_it_is_still_seen_as_new() {
+        use std::os::fd::{AsFd, AsRawFd};
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        if !Path::new("/dev/fuse").exists()
+            || !Path::new(crate::FUSERMOUNT).exists()
+            || !fusectl_mounted()
+        {
+            eprintln!("skipping: /dev/fuse, fusermount3 or fusectl is unavailable");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("fb-reuse-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mount = || {
+            let (ours, theirs) = crate::fdpass::socketpair().unwrap();
+            let theirs_raw = theirs.as_raw_fd();
+            let mut cmd = Command::new(crate::FUSERMOUNT);
+            cmd.arg("--")
+                .arg(&dir)
+                .env("_FUSE_COMMFD", theirs_raw.to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null());
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::fcntl(theirs_raw, libc::F_SETFD, 0) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let mut child = cmd.spawn().unwrap();
+            drop(theirs);
+            let fd = crate::fdpass::recv_fd(ours.as_fd()).unwrap();
+            let _ = child.wait();
+            let dev = find(&dir).unwrap().map(|e| e.dev);
+            (fd, dev)
+        };
+        let unmount = || {
+            let _ = Command::new(crate::FUSERMOUNT)
+                .args(["-u", "-z", "--"])
+                .arg(&dir)
+                .status();
+        };
+
+        // Up to a few tries: something else in the session may take the
+        // freed number first, which proves nothing either way.
+        let mut reused = false;
+        for _ in 0..5 {
+            // `before` holds the first connection, as it would hold a
+            // stranger's that closes while the daemon works.
+            let (first, first_dev) = mount();
+            let before = fuse_connections().unwrap().unwrap();
+            drop(first);
+            unmount();
+            let (second, second_dev) = mount();
+            let now = fuse_connections().unwrap().unwrap();
+            drop(second);
+            unmount();
+            let (Some(first_dev), Some(second_dev)) = (first_dev, second_dev) else {
+                continue;
+            };
+            if first_dev != second_dev {
+                continue;
+            }
+            reused = true;
+            assert!(
+                new_connections(&before, &now).contains(&second_dev),
+                "the mount on reused connection {second_dev} was not seen as new"
+            );
+            break;
+        }
+        let _ = std::fs::remove_dir(&dir);
+        assert!(reused, "the kernel never reused a connection number");
+    }
 
     #[test]
     fn parses_regular_line() {

@@ -85,6 +85,7 @@ happens outside, and the `/dev/fuse` descriptor is passed back in.
 | Stop the daemon for everyone by giving a directory a name that is not UTF-8 (the parent of a mountpoint can be renamed, and the kernel writes the name into the mount table as raw bytes) | The mount table is read and compared as bytes; only filesystem type and source become text, for the journal | `a_name_that_is_not_utf8_in_the_mount_table_does_not_stop_the_daemon`, `a_path_that_is_not_utf8_is_read_byte_for_byte` |
 | Make other applications wait | Every request is served on its own worker; mountpoints are claimed so two requests cannot race for one | `a_stuck_request_does_not_hold_up_another_application`, `several_applications_can_mount_at_once` |
 | Impersonate another app by pid reuse, or by handing the bus connection to another process and exiting | The caller is pinned by the pidfd the bus captured together with the pid, confirmed still current after `/proc/<pid>` is opened; uid and app id are then both read through that one handle | `a_pidfd_pins_this_process`, `a_pidfd_whose_process_died_is_refused`, `dead_pid_is_an_error_not_an_identity`, and see below |
+| Hide a stray mount behind a recycled FUSE connection number | Connections are compared by number and by the inode of their `fusectl` directory | `the_kernel_reuses_a_connection_number_and_it_is_still_seen_as_new`, `a_reused_connection_number_is_a_new_connection` |
 | Have the daemon unmount somebody else's filesystem | A mount is removed only if it went from connected to disconnected exactly when the daemon dropped its descriptor | `only_a_mount_that_died_with_our_descriptor_is_ours`, `a_stranger_s_filesystem_is_never_unmounted` |
 | A mount outliving the application that asked for it | `auto_unmount` is honoured by the daemon itself: it watches the application's own socket and removes the mount when that closes | `auto_unmount_removes_the_mount_when_the_application_dies`, `without_auto_unmount_a_closed_socket_leaves_the_mount_alone`, `auto_unmount_is_taken_by_the_daemon_not_passed_on` |
 
@@ -227,7 +228,13 @@ in the session. So the mount that *changed* is the daemon's.
 Both narrowing facts are weaker than they look, and getting them wrong is
 how a stray mount stays. Neither the mount id nor the connection number is a
 lasting name: the kernel hands both back and gives them out again, so a
-comparison across time is by id *and* place, never by number alone. And the
+comparison across time is never by number alone — a mount by id *and* place,
+a connection by number *and* the inode of its directory in `fusectl`, which
+comes from a counter and is not handed out again. The connection number is
+the lowest free one, so a connection that closes while the daemon works
+gives its number straight to the next mount; compared by number, a stray
+mount that got it looked older than the operation and was never examined
+(found by the suite running in parallel, 2 runs in 10). And the
 narrowing by connection is only available when the kernel is publishing its
 connection list at all — `/sys/fs/fuse/connections` is an ordinary empty
 directory when `fusectl` is not mounted, which reads exactly like "no

@@ -428,9 +428,8 @@ impl State {
     /// appeared while the helper ran, and not the approved directory.
     ///
     /// Neither test is proof on its own. The mount table belongs to the whole
-    /// session, anything may mount at any moment, and the kernel reuses
-    /// connection numbers after an abort. This narrows the field; `we_made`
-    /// decides.
+    /// session and anything may mount at any moment. This narrows the field;
+    /// `we_made` decides.
     fn misplaced_candidates(
         &self,
         before: &HashSet<mountinfo::MountKey>,
@@ -841,7 +840,7 @@ impl State {
             connections_before,
             mountinfo::fuse_connections().unwrap_or(None),
         ) {
-            (Some(before), Some(now)) => Some(now.difference(&before).cloned().collect()),
+            (Some(before), Some(now)) => Some(mountinfo::new_connections(&before, &now)),
             _ => None,
         };
 
