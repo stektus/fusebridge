@@ -1008,6 +1008,74 @@ fn auto_unmount_finds_a_mount_that_was_moved() {
     );
 }
 
+/// An application can die the instant it has its descriptor, before the
+/// daemon has even answered the call. That is the moment the daemon is
+/// still writing the mount down, and the watcher it has just started must
+/// not find the record missing and conclude that somebody else already
+/// took the mount away. One round proves little — the window is a few
+/// microseconds, and before the fix about one round in forty fell into it —
+/// so the test runs enough to fail on that code almost every time.
+#[test]
+fn auto_unmount_holds_for_an_application_that_dies_at_once() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount3 is unavailable");
+        return;
+    }
+    const ROUNDS: usize = 200;
+    let fx = Fixture::new("autodiesatonce");
+    let proxy = fx.proxy();
+    let opts = vec!["auto_unmount".to_string()];
+
+    for round in 0..ROUNDS {
+        let dir = fx.mkdir(&format!("drive{round}"));
+        let (ours, theirs) = socketpair();
+        // The application: take the descriptor, then die — close the
+        // descriptor and its end of the socket — without waiting for the
+        // answer to its call.
+        let app = std::thread::spawn(move || {
+            if let Some(fd) = recv_fd(ours) {
+                unsafe { libc::close(fd) };
+            }
+            unsafe { libc::close(ours) };
+        });
+        let result = {
+            // SAFETY: `theirs` stays open until it is closed below.
+            let borrowed = unsafe { BorrowedFd::borrow_raw(theirs) };
+            proxy
+                .call::<_, _, ()>(
+                    "Mount",
+                    &(
+                        &opts,
+                        dir.display().to_string(),
+                        zbus::zvariant::Fd::from(borrowed),
+                    ),
+                )
+                .map_err(|e| error_text(&e))
+        };
+        unsafe { libc::close(theirs) };
+        app.join().unwrap();
+        result.unwrap_or_else(|e| panic!("round {round}: the mount was refused: {e}"));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while is_mounted(&dir) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !is_mounted(&dir),
+            "round {round}: the mount outlived an application that died at once, \
+             despite auto_unmount\n{}",
+            fx.journal()
+        );
+    }
+
+    let listed: Vec<(String, String, String, String)> =
+        proxy.call("ListMounts", &()).expect("ListMounts must work");
+    assert!(
+        listed.is_empty(),
+        "removed mounts are still listed: {listed:?}"
+    );
+}
+
 /// Atomically swap two directory entries, whatever their types.
 /// This is how a real attacker swaps a directory for a symlink: the path
 /// is never missing, so there is no window in which the request simply

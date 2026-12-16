@@ -162,9 +162,11 @@ struct Registry {
 }
 
 impl Registry {
-    /// A number for a mount about to be recorded. Never reused.
-    fn reserve_id(&mut self) -> u64 {
+    /// Record a mount under a number of its own, never reused, and return
+    /// the number.
+    fn add(&mut self, record: MountRecord) -> u64 {
         self.next_id += 1;
+        self.mounts.insert(self.next_id, record);
         self.next_id
     }
 
@@ -926,18 +928,17 @@ impl State {
         }
         drop(fuse_fd);
 
-        // Set up the watcher before the mount is announced, so there is no
-        // moment where the mount exists and nothing is waiting on the
-        // application. If the pipe cannot be made, say so and carry on
-        // without it rather than failing a mount that otherwise worked.
-        let id = self.registry.lock().unwrap().reserve_id();
-        let watcher_stop = if auto_unmount {
+        // Record the mount first and only then start the watcher. The
+        // application may already be gone — it can die the moment it has the
+        // descriptor — and a watcher that runs before the record exists finds
+        // nothing, takes that to mean the mount was already removed, and
+        // leaves it standing for good. Started after, it sees end-of-file at
+        // once and finds the record. If the pipe cannot be made, say so and
+        // carry on without it rather than failing a mount that otherwise
+        // worked.
+        let watcher = if auto_unmount {
             match fdpass::stop_pipe() {
-                Ok((stop_r, stop_w)) => {
-                    let app_socket = comm_fd.into();
-                    self.watch_for_exit(id, mp.clone(), app_socket, stop_r);
-                    Some(stop_w)
-                }
+                Ok(pipe) => Some(pipe),
                 Err(e) => {
                     error!(
                         "auto_unmount app={} mountpoint='{}': cannot watch the application \
@@ -951,6 +952,7 @@ impl State {
         } else {
             None
         };
+        let (watcher_start, watcher_stop) = watcher.unzip();
 
         info!(
             "mount OK app={} pid={} mountpoint='{}' fstype={} source='{}'{}",
@@ -967,21 +969,25 @@ impl State {
         );
         let key = entry.key();
         let unique_id = mountinfo::unique_mount_id(&mp);
-        self.registry.lock().unwrap().mounts.insert(
-            id,
-            MountRecord {
-                app_id: caller.app_id,
-                fstype: entry.fstype,
-                source: entry.source,
-                dir: approved.dir,
-                path: mp,
-                key,
-                unique_id,
-                child,
-                _comm: ours,
-                _watcher_stop: watcher_stop,
-            },
-        );
+        let journal_mp = mp.clone();
+        let id = self.registry.lock().unwrap().add(MountRecord {
+            app_id: caller.app_id,
+            fstype: entry.fstype,
+            source: entry.source,
+            dir: approved.dir,
+            path: mp,
+            key,
+            unique_id,
+            child,
+            _comm: ours,
+            _watcher_stop: watcher_stop,
+        });
+        // Between the record and the watcher an Unmount may remove the
+        // record. That closes the stop pipe, and the watcher, once running,
+        // sees it and leaves.
+        if let Some(stop_r) = watcher_start {
+            self.watch_for_exit(id, journal_mp, comm_fd.into(), stop_r);
+        }
         Ok(())
     }
 
