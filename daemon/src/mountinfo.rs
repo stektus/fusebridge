@@ -283,8 +283,13 @@ fn statx_mount(
     (rc == 0).then_some((stx.stx_mask, stx.stx_mnt_id))
 }
 
-/// Could this mount be one this operation caused? It has to sit somewhere
-/// other than the approved directory, and it has to be new.
+/// Could this mount be one this operation caused? It has to be new.
+///
+/// The approved directory is not set apart. A request that failed with a
+/// mount standing there has not shown that the mount is its own: something
+/// else may have been mounted on that path while the helper ran, and taking
+/// it down on the strength of where it sits is removing a stranger's mount.
+/// So it is a candidate like any other, and the liveness transition decides.
 ///
 /// `connections` narrows that further to mounts whose FUSE connection also
 /// appeared during the operation. It is `None` when the kernel is not
@@ -294,13 +299,44 @@ fn statx_mount(
 /// candidates; it does not remove anything on its own.
 pub fn could_be_from_this_operation(
     entry: &MountEntry,
-    approved: &Path,
     before: &std::collections::HashSet<MountKey>,
     connections: Option<&std::collections::HashSet<String>>,
 ) -> bool {
-    entry.mount_point != approved
-        && !before.contains(&entry.key())
-        && connections.is_none_or(|c| c.contains(&entry.dev))
+    !before.contains(&entry.key()) && connections.is_none_or(|c| c.contains(&entry.dev))
+}
+
+/// The FUSE mounts nothing else is mounted on top of.
+///
+/// A path leads to the topmost of the mounts stacked on it, so anything
+/// asked or done by path — whether the mount answers, `fusermount3 -u` —
+/// is about that one. A mount underneath cannot be examined or removed by
+/// its path, and judging it by what the one on top says is how a stranger's
+/// mount gets taken for this daemon's.
+pub fn topmost_fuse_mounts() -> std::io::Result<Vec<MountEntry>> {
+    let content = read_table()?;
+    Ok(topmost(parse(&content))
+        .into_iter()
+        .filter(|e| e.fstype.starts_with("fuse"))
+        .collect())
+}
+
+/// Of the entries in table order, the last at each mountpoint — the order
+/// `find` relies on as well.
+fn topmost(entries: Vec<MountEntry>) -> Vec<MountEntry> {
+    let mut seen = std::collections::HashSet::new();
+    let mut top: Vec<MountEntry> = entries
+        .into_iter()
+        .rev()
+        .filter(|e| seen.insert(e.mount_point.clone()))
+        .collect();
+    top.reverse();
+    top
+}
+
+/// Whether the mount `key` names is still anywhere in the table.
+pub fn present(key: &MountKey) -> std::io::Result<bool> {
+    let content = read_table()?;
+    Ok(parse(&content).iter().any(|e| e.key() == *key))
 }
 
 /// Read the live mountinfo and find the entry for `mount_point`, if any.
@@ -531,53 +567,64 @@ mod tests {
     #[test]
     fn an_unavailable_connection_list_widens_rather_than_empties_the_field() {
         let stray = entry("99", "0:157", "/victim/.ssh");
-        let approved = Path::new("/root/a/.ssh");
         let before = std::collections::HashSet::new();
 
         // Unavailable: still a candidate, to be decided by liveness.
-        assert!(could_be_from_this_operation(
-            &stray, approved, &before, None
-        ));
+        assert!(could_be_from_this_operation(&stray, &before, None));
         // Available and matching: a candidate, as before.
         let ours: std::collections::HashSet<String> = ["0:157".to_string()].into_iter().collect();
-        assert!(could_be_from_this_operation(
-            &stray,
-            approved,
-            &before,
-            Some(&ours)
-        ));
+        assert!(could_be_from_this_operation(&stray, &before, Some(&ours)));
         // Available and not matching: somebody else's connection.
         let other: std::collections::HashSet<String> = ["0:2".to_string()].into_iter().collect();
-        assert!(!could_be_from_this_operation(
-            &stray,
-            approved,
-            &before,
-            Some(&other)
-        ));
+        assert!(!could_be_from_this_operation(&stray, &before, Some(&other)));
     }
 
     #[test]
-    fn the_approved_mount_and_pre_existing_mounts_are_never_candidates() {
-        let approved = Path::new("/root/a/.ssh");
+    fn pre_existing_mounts_are_never_candidates() {
         let before: std::collections::HashSet<MountKey> =
             [entry("7", "0:157", "/somewhere/else").key()]
                 .into_iter()
                 .collect();
 
-        // The mount that landed where it was supposed to.
-        assert!(!could_be_from_this_operation(
-            &entry("99", "0:157", "/root/a/.ssh"),
-            approved,
-            &before,
-            None
-        ));
-        // A mount that was already there when the operation started.
         assert!(!could_be_from_this_operation(
             &entry("7", "0:157", "/somewhere/else"),
-            approved,
             &before,
             None
         ));
+    }
+
+    /// A failed request with a mount at the approved path has not shown the
+    /// mount is its own — the path may have been mounted on by something
+    /// else meanwhile. It goes before the same test as any other candidate
+    /// rather than being taken down for where it sits.
+    #[test]
+    fn a_new_mount_at_the_approved_path_is_a_candidate_not_a_given() {
+        let before = std::collections::HashSet::new();
+        let ours: std::collections::HashSet<String> = ["0:157".to_string()].into_iter().collect();
+        assert!(could_be_from_this_operation(
+            &entry("99", "0:157", "/root/a/.ssh"),
+            &before,
+            Some(&ours)
+        ));
+        assert!(!could_be_from_this_operation(
+            &entry("99", "0:2", "/root/a/.ssh"),
+            &before,
+            Some(&ours)
+        ));
+    }
+
+    /// Only the mount on top at a path is what that path leads to.
+    #[test]
+    fn only_the_top_of_a_stack_is_topmost() {
+        let table = vec![
+            entry("1", "0:1", "/a"),
+            entry("2", "0:2", "/b"),
+            entry("3", "0:3", "/a"),
+            entry("4", "0:4", "/c"),
+            entry("5", "0:5", "/a"),
+        ];
+        let ids: Vec<String> = topmost(table).into_iter().map(|e| e.id).collect();
+        assert_eq!(ids, ["2", "4", "5"]);
     }
 
     /// Mount ids are handed back and given out again. A stray mount that
@@ -586,7 +633,6 @@ mod tests {
     /// id *and* place rather than by id.
     #[test]
     fn a_recycled_mount_id_somewhere_new_is_still_a_new_mount() {
-        let approved = Path::new("/root/a/.ssh");
         let before: std::collections::HashSet<MountKey> =
             [entry("7", "0:157", "/gone/by/now").key()]
                 .into_iter()
@@ -594,7 +640,6 @@ mod tests {
 
         assert!(could_be_from_this_operation(
             &entry("7", "0:157", "/victim/.ssh"),
-            approved,
             &before,
             None
         ));

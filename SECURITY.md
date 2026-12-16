@@ -88,7 +88,7 @@ happens outside, and the `/dev/fuse` descriptor is passed back in.
 | Impersonate another app by pid reuse, or by handing the bus connection to another process and exiting | The caller is pinned by the pidfd the bus captured together with the pid, confirmed still current after `/proc/<pid>` is opened; uid and app id are then both read through that one handle | `a_pidfd_pins_this_process`, `a_pidfd_whose_process_died_is_refused`, `dead_pid_is_an_error_not_an_identity`, and see below |
 | Keep a stray mount alive by having the daemon's descriptor inherited by a helper started for a concurrent request | Every descriptor the daemon makes or receives is close-on-exec; every helper starts with all descriptors above stderr marked close-on-exec and only its own socket let through | `a_concurrent_helper_cannot_keep_a_stray_mount_alive`, `a_helper_inherits_only_what_it_is_given`, `a_received_descriptor_closes_on_exec`, `both_ends_of_a_socket_pair_close_on_exec`, `two_descriptors_are_refused_and_both_closed` |
 | Hide a stray mount behind a recycled FUSE connection number | Connections are compared by number and by the inode of their `fusectl` directory | `the_kernel_reuses_a_connection_number_and_it_is_still_seen_as_new`, `a_reused_connection_number_is_a_new_connection` |
-| Have the daemon unmount somebody else's filesystem | A mount is removed only if it went from connected to disconnected exactly when the daemon dropped its descriptor | `only_a_mount_that_died_with_our_descriptor_is_ours`, `a_stranger_s_filesystem_is_never_unmounted` |
+| Have the daemon unmount somebody else's filesystem | A mount is removed only if it went from connected to disconnected exactly when the daemon dropped its descriptor — a mount standing at the approved path after a failed request included; removal stops the moment anything else is on top at that path | `only_a_mount_that_died_with_our_descriptor_is_ours`, `a_stranger_s_filesystem_is_never_unmounted`, `a_mount_that_takes_the_approved_path_is_not_taken_for_ours` |
 | A mount outliving the application that asked for it | `auto_unmount` is honoured by the daemon itself: it watches the application's own socket and removes the mount when that closes. The mount is recorded before the watcher starts, so an application that dies the moment it has its descriptor, before its call is even answered, is not mistaken for a mount somebody already removed | `auto_unmount_removes_the_mount_when_the_application_dies`, `auto_unmount_holds_for_an_application_that_dies_at_once`, `without_auto_unmount_a_closed_socket_leaves_the_mount_alone`, `auto_unmount_is_taken_by_the_daemon_not_passed_on` |
 
 The tests live in [daemon/tests/attacks.rs](daemon/tests/attacks.rs) and
@@ -257,6 +257,16 @@ business. Both are left alone.
 That last distinction was not there at first, and its absence was a bug: a
 crashed filesystem elsewhere in the session, appearing during a request,
 matched everything the daemon then looked at.
+
+The approved path gets no exemption from that test. A request can fail with
+a mount standing exactly where it asked: the directory above was renamed
+while the helper ran, the daemon's mount went with it, and something else
+was mounted on the directory that took the old place. Taking down whatever
+stood at the approved path removed that stranger and left the daemon's own
+mount, dead, in the renamed directory. Every new mount, that one included,
+now goes before the same test, and removal by path stops as soon as the
+mount on top is not the one being removed, so nothing stacked over or under
+it goes too.
 
 "Disconnected" is not one error, either. A connection that was set up and
 then lost fails with `ENOTCONN`; one dropped before anybody answered INIT —

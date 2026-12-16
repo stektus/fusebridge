@@ -426,13 +426,22 @@ impl State {
         }
     }
 
-    /// Remove a mount the daemon decided must not stay. Unmounting names a
-    /// path, and a path can be swapped just like any other, so this keeps
-    /// trying until the mount is actually gone from the table.
-    fn force_unmount(&self, path: &Path) -> bool {
+    /// Remove the mount `target` names, which sits at `path`, now that the
+    /// daemon has decided it must not stay. Returns whether it is gone.
+    ///
+    /// Unmounting names a path, and a path can be swapped just like any
+    /// other, so this keeps trying while that mount is still on top there.
+    /// It stops the moment something else is on top instead: `fusermount3
+    /// -u` takes whatever a path leads to, and a mount that came to sit
+    /// over this one — or this one gone and a stranger's left underneath —
+    /// is not the daemon's to remove. Emptying the path would remove them
+    /// all.
+    fn force_unmount(&self, path: &Path, target: &mountinfo::MountKey) -> bool {
+        let gone = || matches!(mountinfo::present(target), Ok(false));
         for _ in 0..REVERT_ATTEMPTS {
             match mountinfo::find(path) {
                 Ok(None) => return true,
+                Ok(Some(top)) if top.key() != *target => return gone(),
                 Ok(Some(_)) => {}
                 Err(_) => return false,
             }
@@ -446,12 +455,13 @@ impl State {
                 .status();
             std::thread::sleep(REVERT_PAUSE);
         }
-        matches!(mountinfo::find(path), Ok(None))
+        gone()
     }
 
-    /// Everything that could be the mount this operation caused, going the
-    /// wrong way: new since the operation started, on a FUSE connection that
-    /// appeared while the helper ran, and not the approved directory.
+    /// Everything that could be the mount this operation caused: new since
+    /// the operation started, on a FUSE connection that appeared while the
+    /// helper ran, and on top at its mountpoint — the approved one included,
+    /// since a mount standing there after a failure is not proven ours.
     ///
     /// Neither test is proof on its own. The mount table belongs to the whole
     /// session and anything may mount at any moment. This narrows the field;
@@ -460,13 +470,11 @@ impl State {
         &self,
         before: &HashSet<mountinfo::MountKey>,
         ours: Option<&HashSet<String>>,
-        approved: &Path,
-    ) -> Vec<PathBuf> {
-        mountinfo::fuse_mounts()
+    ) -> Vec<mountinfo::MountEntry> {
+        mountinfo::topmost_fuse_mounts()
             .unwrap_or_default()
             .into_iter()
-            .filter(|entry| mountinfo::could_be_from_this_operation(entry, approved, before, ours))
-            .map(|entry| entry.mount_point)
+            .filter(|entry| mountinfo::could_be_from_this_operation(entry, before, ours))
             .collect()
     }
 
@@ -483,15 +491,22 @@ impl State {
     /// Found by running the attack suite on systems where the first reading
     /// happened to lose that race — it is a race, so it hides as soon as
     /// anything slows the path down.
+    ///
+    /// Stopping at the first reading that shows anything does not lose this
+    /// operation's mount behind a stranger's that turned up first. The
+    /// helper hands over the descriptor only once its `mount(2)` has
+    /// returned, so when the daemon holds one, its mount is already in the
+    /// table and in that same reading. When it holds none, the helper still
+    /// has its own copy, letting go changes nothing, and `we_made` could
+    /// not pick the mount out however long this looked.
     fn watch_for_misplaced(
         &self,
         before: &HashSet<mountinfo::MountKey>,
         ours: Option<&HashSet<String>>,
-        approved: &Path,
-    ) -> Vec<PathBuf> {
+    ) -> Vec<mountinfo::MountEntry> {
         let deadline = Instant::now() + STRAY_WATCH;
         loop {
-            let found = self.misplaced_candidates(before, ours, approved);
+            let found = self.misplaced_candidates(before, ours);
             if !found.is_empty() || Instant::now() >= deadline {
                 return found;
             }
@@ -518,14 +533,15 @@ impl State {
     /// `before` must be gathered while the descriptor is still held.
     fn we_made(
         &self,
-        candidates: &[PathBuf],
+        candidates: &[mountinfo::MountEntry],
         before: &HashMap<PathBuf, policy::Liveness>,
-    ) -> Vec<PathBuf> {
+    ) -> Vec<mountinfo::MountEntry> {
         candidates
             .iter()
-            .filter(|path| {
+            .filter(|entry| {
+                let path = entry.mount_point.as_path();
                 let was = before
-                    .get(*path)
+                    .get(path)
                     .copied()
                     .unwrap_or(policy::Liveness::Unasked);
                 let now = policy::liveness_within(path, LIVENESS_TIMEOUT);
@@ -544,13 +560,16 @@ impl State {
     }
 
     /// What each of these mounts has to say for itself right now.
-    fn liveness_of(&self, candidates: &[PathBuf]) -> HashMap<PathBuf, policy::Liveness> {
+    fn liveness_of(
+        &self,
+        candidates: &[mountinfo::MountEntry],
+    ) -> HashMap<PathBuf, policy::Liveness> {
         candidates
             .iter()
-            .map(|path| {
+            .map(|entry| {
                 (
-                    path.clone(),
-                    policy::liveness_within(path, LIVENESS_TIMEOUT),
+                    entry.mount_point.clone(),
+                    policy::liveness_within(&entry.mount_point, LIVENESS_TIMEOUT),
                 )
             })
             .collect()
@@ -666,7 +685,12 @@ impl State {
             // unmounting, so nothing is still holding the mount open.
             let app_id = record.app_id.clone();
             drop(record);
-            if state.force_unmount(&mp) {
+            let removed = match mountinfo::find(&mp) {
+                Ok(Some(entry)) => state.force_unmount(&mp, &entry.key()),
+                Ok(None) => true,
+                Err(_) => false,
+            };
+            if removed {
                 info!(
                     "auto_unmount app={app_id} mountpoint='{}': the application exited",
                     mp.display()
@@ -681,15 +705,24 @@ impl State {
         });
     }
 
-    /// Remove mounts this operation made that did not land where they should.
-    fn remove_misplaced(&self, paths: &[PathBuf]) -> Vec<PathBuf> {
+    /// Remove the mounts a failed operation made, wherever they landed.
+    /// Returns the ones that are still there.
+    fn remove_misplaced(&self, mounts: &[mountinfo::MountEntry], approved: &Path) -> Vec<PathBuf> {
         let mut left_behind = Vec::new();
-        for path in paths {
-            error!(
-                "removing a mount that landed outside the approved directory: '{}'",
-                path.display()
-            );
-            if !self.force_unmount(path) {
+        for entry in mounts {
+            let path = &entry.mount_point;
+            if path == approved {
+                error!(
+                    "removing the mount this failed request made at '{}'",
+                    path.display()
+                );
+            } else {
+                error!(
+                    "removing a mount that landed outside the approved directory: '{}'",
+                    path.display()
+                );
+            }
+            if !self.force_unmount(path, &entry.key()) {
                 left_behind.push(path.clone());
             }
         }
@@ -885,25 +918,20 @@ impl State {
             && fuse_fd.is_some();
 
         if !verified {
-            // Only go looking for a misplaced mount when nothing appeared at
-            // the approved path. If the mount is there and the request failed
-            // for some other reason, no mount went astray, and anything else
-            // new in the table belongs to somebody else.
-            let stuck = if entry.is_none() {
-                // Ask who is answering while the descriptor is still held:
-                // that is what tells this operation's mount apart from a
-                // filesystem somebody else happens to be starting.
-                let candidates =
-                    self.watch_for_misplaced(&mounts_before, new_connections.as_ref(), &mp);
-                let before_drop = self.liveness_of(&candidates);
-                drop(fuse_fd);
-                let ours = self.we_made(&candidates, &before_drop);
-                self.remove_misplaced(&ours)
-            } else {
-                drop(fuse_fd);
-                self.force_unmount(&mp);
-                Vec::new()
-            };
+            // Whatever this operation mounted, wherever it went, has to go —
+            // and nothing else may. A mount standing at the approved path
+            // proves nothing by its place: if the directory moved, this
+            // operation's mount went with it and the one at the path is
+            // somebody else's, mounted there meanwhile. So every new mount,
+            // that one included, goes before the same test. Ask who is
+            // answering while the descriptor is still held: letting go of it
+            // is what tells this operation's mount apart from a filesystem
+            // somebody else happens to be starting.
+            let candidates = self.watch_for_misplaced(&mounts_before, new_connections.as_ref());
+            let before_drop = self.liveness_of(&candidates);
+            drop(fuse_fd);
+            let ours = self.we_made(&candidates, &before_drop);
+            let stuck = self.remove_misplaced(&ours, &mp);
             let _ = child.kill();
             let _ = child.wait();
 
@@ -949,7 +977,7 @@ impl State {
         let fuse_fd = fuse_fd.expect("verified implies a descriptor");
         if let Err(e) = fdpass::send_fd(comm_fd.as_fd(), fuse_fd.as_fd()) {
             drop(fuse_fd);
-            self.force_unmount(&mp);
+            self.force_unmount(&mp, &entry.key());
             let _ = child.kill();
             let _ = child.wait();
             error!(

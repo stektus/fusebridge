@@ -1924,6 +1924,119 @@ fn several_applications_can_mount_at_once() {
     assert_eq!(listed.len(), dirs.len(), "every mount must be recorded");
 }
 
+/// A request that fails with a mount standing at the approved path has not
+/// shown the mount is its own. Here the application holds nothing back: while
+/// the daemon's helper is stopped, the directory above the mountpoint is
+/// renamed, a fresh directory takes the old place, and a filesystem the
+/// daemon never saw is mounted on it. The daemon's mount goes with the
+/// renamed directory, or — if the helper had already resolved the old path —
+/// on top of the stranger, or nowhere. Whichever, the one at the approved
+/// path is somebody else's and must stay, and the daemon's own must not.
+///
+/// The old code took down whatever stood at the approved path, until the
+/// path was empty: the stranger went, and the daemon's mount was left
+/// behind, dead, in the renamed directory.
+#[test]
+fn a_mount_that_takes_the_approved_path_is_not_taken_for_ours() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount3 is unavailable");
+        return;
+    }
+    let fx = Fixture::new("usurper");
+    let daemon = fx.daemon.id();
+    let mut exercised = false;
+
+    for attempt in 0..5 {
+        let parent = fx.mkdir(&format!("a{attempt}"));
+        let moved = fx.root.join(format!("moved{attempt}"));
+        let target = parent.join("m");
+        std::fs::create_dir(&target).unwrap();
+
+        let freezer = Freezer::new(daemon);
+        let (fx_ref, target_ref, freezer_ref) = (&fx, &target, &freezer);
+        let staged = std::thread::scope(|scope| {
+            let freezer = freezer_ref;
+            let request = scope.spawn(move || fx_ref.mount(target_ref, &[]));
+            let helper = loop {
+                if let Some(&pid) = freezer.stopped().first() {
+                    break Some(pid);
+                }
+                if request.is_finished() {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_micros(200));
+            };
+            freezer.arm(false);
+            if helper.is_none() {
+                if request.join().unwrap().is_ok() {
+                    let _ = fx_ref.unmount(target_ref);
+                }
+                return None;
+            }
+            std::fs::rename(&parent, &moved).unwrap();
+            std::fs::create_dir_all(target_ref).unwrap();
+            let stranger = serve_directly(target_ref);
+            let stranger_ids = mount_ids_at(target_ref);
+            freezer.thaw();
+            Some((request.join().unwrap(), stranger, stranger_ids))
+        });
+        drop(freezer);
+        let Some((outcome, stranger, stranger_ids)) = staged else {
+            continue;
+        };
+        exercised = true;
+
+        let at_target = mount_ids_at(&target);
+        let left_in_moved = mounted_under(&moved);
+        let journal = fx.journal();
+        drop(stranger);
+        for _ in 0..at_target.len() {
+            let _ = Command::new(FUSERMOUNT)
+                .args(["-u", "-z", "--"])
+                .arg(&target)
+                .status();
+        }
+
+        assert_eq!(stranger_ids.len(), 1, "the stranger was not mounted");
+        assert!(
+            outcome.is_err(),
+            "a mount whose directory moved away must be refused"
+        );
+        assert_eq!(
+            at_target, stranger_ids,
+            "the approved path must hold the stranger's mount and nothing else\n\
+             daemon journal:\n{journal}"
+        );
+        assert!(
+            left_in_moved.is_empty(),
+            "the daemon's own mount was left standing at {left_in_moved:?}\n\
+             daemon journal:\n{journal}"
+        );
+        break;
+    }
+    assert!(
+        exercised,
+        "the helper was never caught, so nothing was tested"
+    );
+}
+
+/// The ids of the mounts stacked at exactly `path`, bottom first.
+fn mount_ids_at(path: &Path) -> Vec<String> {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(content) = std::fs::read("/proc/self/mountinfo") else {
+        return Vec::new();
+    };
+    content
+        .split(|&b| b == b'\n')
+        .filter_map(|line| {
+            let fields: Vec<&[u8]> = line.split(|&b| b == b' ').collect();
+            let at = fields.get(4)?;
+            (std::ffi::OsStr::from_bytes(&unescape(at)) == path.as_os_str())
+                .then(|| String::from_utf8_lossy(fields[0]).into_owned())
+        })
+        .collect()
+}
+
 /// The mount table belongs to the whole session, and other programs mount
 /// things whenever they like — including filesystems whose server has died,
 /// which look exactly like a mount of ours that went astray. Removing one of
