@@ -74,6 +74,17 @@ struct MountRecord {
     app_id: String,
     fstype: String,
     source: String,
+    /// The directory the mount sits on, held open. The directory itself
+    /// cannot be renamed while it is a mountpoint, but its parent can, and
+    /// the mount travels with it — so the path the mount was made at is not
+    /// where it is now. The descriptor follows the directory wherever it
+    /// goes, which is how the record stays with its mount. Holding it does
+    /// not hold the mount: it pins the directory underneath, not the
+    /// filesystem on top (measured: a plain `fusermount3 -u` still works).
+    dir: std::fs::File,
+    /// Where the mount was last seen. Refreshed from `dir` under the
+    /// registry lock before anything is decided by it; see [`MountRecord::follow`].
+    path: PathBuf,
     /// Which mount this record is about. The map is keyed by path, and a
     /// path outlives the mount that sat on it: the mount can go away and
     /// another program's can take its place. Without this the daemon would
@@ -101,6 +112,30 @@ struct MountRecord {
     _watcher_stop: Option<OwnedFd>,
 }
 
+impl MountRecord {
+    /// Bring `path` up to date with wherever the directory is now. Reading
+    /// the descriptor's link asks nothing of any filesystem, so this cannot
+    /// hang. A directory that has been removed — which detaches every mount
+    /// on it — keeps its last known path, and the mount table then says that
+    /// nothing of ours is there.
+    fn follow(&mut self) {
+        let link = format!("/proc/self/fd/{}", self.dir.as_raw_fd());
+        let Ok(now) = std::fs::read_link(&link) else {
+            return;
+        };
+        if now.as_os_str().as_encoded_bytes().ends_with(b" (deleted)") || now == self.path {
+            return;
+        }
+        info!(
+            "mount of app {} moved from '{}' to '{}'",
+            self.app_id,
+            self.path.display(),
+            now.display()
+        );
+        self.path = now;
+    }
+}
+
 struct Caller {
     pid: u32,
     app_id: String,
@@ -110,17 +145,43 @@ struct Caller {
 /// it is in the middle of making. Requests run on worker threads, so both
 /// have to be decided together, under one lock.
 ///
+/// Mounts are kept by a number of the daemon's own, not by path: a path is
+/// only where a mount was, and two records could even come to read as the
+/// same path. Look a mount up by where it is now with [`Registry::at`].
+///
 /// `in_progress` carries the app id as well as the path, because a request
 /// in flight counts against its application's ration just as a finished
 /// mount does; counting only finished ones would let a burst of concurrent
 /// requests walk past the limit.
 #[derive(Default)]
 struct Registry {
-    mounts: HashMap<PathBuf, MountRecord>,
+    mounts: HashMap<u64, MountRecord>,
     in_progress: HashMap<PathBuf, String>,
+    next_id: u64,
 }
 
 impl Registry {
+    /// A number for a mount about to be recorded. Never reused.
+    fn reserve_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    /// Refresh where every recorded mount is now.
+    fn follow(&mut self) {
+        for rec in self.mounts.values_mut() {
+            rec.follow();
+        }
+    }
+
+    /// The recorded mount at this path, as of the last [`Registry::follow`].
+    fn at(&self, path: &Path) -> Option<u64> {
+        self.mounts
+            .iter()
+            .find(|(_, rec)| rec.path == path)
+            .map(|(id, _)| *id)
+    }
+
     /// How many mounts this application has, counting work in flight.
     fn held_by(&self, app_id: &str) -> usize {
         self.mounts.values().filter(|r| r.app_id == app_id).count()
@@ -146,8 +207,10 @@ enum MountNow {
     Unknown,
 }
 
-/// Compare a record against the live mount table.
-fn mount_now(mp: &Path, record: &MountRecord) -> MountNow {
+/// Compare a record against the live mount table, at the place the record
+/// last saw its mount — so `follow` it first.
+fn mount_now(record: &MountRecord) -> MountNow {
+    let mp = record.path.as_path();
     let entry = match mountinfo::find(mp) {
         Ok(Some(entry)) => entry,
         Ok(None) => return MountNow::Gone,
@@ -287,21 +350,28 @@ impl State {
     /// Forgetting a mount costs the ability to unmount it later, so a record
     /// is never dropped merely because the mount table could not be read,
     /// and only when the mount is missing from two separate readings.
-    fn sweep_stale(&self, mounts: &mut HashMap<PathBuf, MountRecord>) {
-        let missing: Vec<PathBuf> = mounts
-            .keys()
-            .filter(|mp| matches!(mountinfo::find(mp), Ok(None)))
-            .cloned()
+    ///
+    /// Records are looked for where their mounts are now, not where they
+    /// were made: a mount whose parent directory was renamed is still alive,
+    /// and forgetting it would hand its application a free place in its
+    /// ration and take away the means to unmount it.
+    fn sweep_stale(&self, registry: &mut Registry) {
+        registry.follow();
+        let mounts = &mut registry.mounts;
+        let missing: Vec<u64> = mounts
+            .iter()
+            .filter(|(_, rec)| matches!(mountinfo::find(&rec.path), Ok(None)))
+            .map(|(id, _)| *id)
             .collect();
-        for mp in missing {
-            if !matches!(mountinfo::find(&mp), Ok(None)) {
+        for id in missing {
+            if !matches!(mountinfo::find(&mounts[&id].path), Ok(None)) {
                 continue;
             }
-            if let Some(mut rec) = mounts.remove(&mp) {
+            if let Some(mut rec) = mounts.remove(&id) {
                 let _ = rec.child.try_wait();
                 info!(
                     "sweep: mount at '{}' (app {}) is gone, dropping record",
-                    mp.display(),
+                    rec.path.display(),
                     rec.app_id
                 );
             }
@@ -311,18 +381,18 @@ impl State {
         // a way no later request can repair: the mount it describes is gone
         // for good. Unlike a missing entry, a present one is not an artefact
         // of a partial reading, so one look is enough.
-        let replaced: Vec<PathBuf> = mounts
+        let replaced: Vec<u64> = mounts
             .iter()
-            .filter(|(mp, rec)| mount_now(mp, rec) == MountNow::Replaced)
-            .map(|(mp, _)| mp.clone())
+            .filter(|(_, rec)| mount_now(rec) == MountNow::Replaced)
+            .map(|(id, _)| *id)
             .collect();
-        for mp in replaced {
-            if let Some(mut rec) = mounts.remove(&mp) {
+        for id in replaced {
+            if let Some(mut rec) = mounts.remove(&id) {
                 let _ = rec.child.try_wait();
                 info!(
                     "sweep: '{}' (app {}) now holds a mount this daemon did not make, \
                      dropping the stale record",
-                    mp.display(),
+                    rec.path.display(),
                     rec.app_id
                 );
             }
@@ -473,7 +543,11 @@ impl State {
     /// closed underneath it. It stops either way: on end-of-file it takes
     /// the mount down, and on the record going away — an explicit unmount,
     /// say — the other end of `stop` closes and it simply leaves.
-    fn watch_for_exit(self: &Arc<Self>, mp: PathBuf, comm: OwnedFd, stop: OwnedFd) {
+    ///
+    /// The mount is named by its record's number, not by `mp`: by the time
+    /// the application dies the mount may be somewhere else. `mp` is only
+    /// for the journal.
+    fn watch_for_exit(self: &Arc<Self>, id: u64, mp: PathBuf, comm: OwnedFd, stop: OwnedFd) {
         let state = Arc::clone(self);
         std::thread::spawn(move || {
             let mut fds = [
@@ -520,15 +594,17 @@ impl State {
                 }
             }
 
-            let record = state.registry.lock().unwrap().mounts.remove(&mp);
-            let Some(record) = record else {
+            let record = state.registry.lock().unwrap().mounts.remove(&id);
+            let Some(mut record) = record else {
                 return; // somebody unmounted it first
             };
+            record.follow();
+            let mp = record.path.clone();
             // The application is gone, but that says nothing about what is
             // mounted there now. If this record's mount was removed by other
             // means and the path was reused, the mount standing there belongs
             // to somebody else and auto_unmount is not a licence to take it.
-            match mount_now(&mp, &record) {
+            match mount_now(&record) {
                 MountNow::Same | MountNow::Unknown => {}
                 MountNow::Gone => {
                     info!(
@@ -624,7 +700,7 @@ impl State {
         // not both proceed, and the ceiling counts work in flight too.
         let _reservation = {
             let mut registry = self.registry.lock().unwrap();
-            self.sweep_stale(&mut registry.mounts);
+            self.sweep_stale(&mut registry);
             // The per-application ration first: it is the one that stops an
             // application from taking the session's whole allowance, which
             // the session ceiling on its own invites.
@@ -640,7 +716,7 @@ impl State {
                     self.max_mounts
                 )));
             }
-            if registry.mounts.contains_key(&mp) {
+            if registry.at(&mp).is_some() {
                 return Err(deny(format!(
                     "'{}' is already mounted via this daemon",
                     mp.display()
@@ -857,11 +933,12 @@ impl State {
         // moment where the mount exists and nothing is waiting on the
         // application. If the pipe cannot be made, say so and carry on
         // without it rather than failing a mount that otherwise worked.
+        let id = self.registry.lock().unwrap().reserve_id();
         let watcher_stop = if auto_unmount {
             match fdpass::stop_pipe() {
                 Ok((stop_r, stop_w)) => {
                     let app_socket = comm_fd.into();
-                    self.watch_for_exit(mp.clone(), app_socket, stop_r);
+                    self.watch_for_exit(id, mp.clone(), app_socket, stop_r);
                     Some(stop_w)
                 }
                 Err(e) => {
@@ -894,11 +971,13 @@ impl State {
         let key = entry.key();
         let unique_id = mountinfo::unique_mount_id(&mp);
         self.registry.lock().unwrap().mounts.insert(
-            mp,
+            id,
             MountRecord {
                 app_id: caller.app_id,
                 fstype: entry.fstype,
                 source: entry.source,
+                dir: approved.dir,
+                path: mp,
                 key,
                 unique_id,
                 child,
@@ -925,8 +1004,12 @@ impl State {
         }
 
         let mut registry = self.registry.lock().unwrap();
+        // Find the mount where it is now: the application may have moved it
+        // by renaming a directory above it, and it is still its mount.
+        registry.follow();
+        let found = registry.at(&mp);
         let mounts = &mut registry.mounts;
-        let Some(record) = mounts.get(&mp) else {
+        let Some((id, record)) = found.and_then(|id| mounts.get(&id).map(|r| (id, r))) else {
             warn!(
                 "DENY unmount app={} pid={} mountpoint='{}': not a mount of this daemon",
                 caller.app_id,
@@ -956,10 +1039,10 @@ impl State {
         // mount. Unmounting on the strength of the path alone would let the
         // daemon remove a mount somebody else made — which is exactly what
         // it refuses to do for a mountpoint it has no record of at all.
-        match mount_now(&mp, record) {
+        match mount_now(record) {
             MountNow::Same => {}
             MountNow::Gone => {
-                let mut rec = mounts.remove(&mp).unwrap();
+                let mut rec = mounts.remove(&id).unwrap();
                 let _ = rec.child.try_wait();
                 info!(
                     "unmount app={} mountpoint='{}': already gone, record dropped",
@@ -969,7 +1052,7 @@ impl State {
                 return Ok(());
             }
             MountNow::Replaced => {
-                let rec = mounts.remove(&mp).unwrap();
+                let rec = mounts.remove(&id).unwrap();
                 warn!(
                     "DENY unmount app={} pid={} mountpoint='{}': the mount this daemon made \
                      there is gone and another one has taken its place; stale record dropped",
@@ -1016,7 +1099,7 @@ impl State {
             )));
         }
 
-        let mut rec = mounts.remove(&mp).unwrap();
+        let mut rec = mounts.remove(&id).unwrap();
         // fusermount3 with auto_unmount notices the unmount and exits.
         std::thread::sleep(Duration::from_millis(100));
         let _ = rec.child.try_wait();
@@ -1032,13 +1115,13 @@ impl State {
     /// List active mounts as (mountpoint, app_id, fstype, source).
     fn list_mounts(&self) -> Vec<(String, String, String, String)> {
         let mut registry = self.registry.lock().unwrap();
-        let Registry { mounts, .. } = &mut *registry;
-        self.sweep_stale(mounts);
-        mounts
-            .iter()
-            .map(|(mp, r)| {
+        self.sweep_stale(&mut registry);
+        registry
+            .mounts
+            .values()
+            .map(|r| {
                 (
-                    mp.display().to_string(),
+                    r.path.display().to_string(),
                     r.app_id.clone(),
                     r.fstype.clone(),
                     r.source.clone(),

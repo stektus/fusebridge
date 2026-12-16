@@ -79,6 +79,7 @@ happens outside, and the `/dev/fuse` descriptor is passed back in.
 | Unmount another application's filesystem | Only mounts this daemon made, and only for the app that made them | `refuses_to_unmount_a_mount_it_did_not_create`, `unmount_is_restricted_to_the_owning_app`, plus a live cross-app run (see below) |
 | Fill the session's mount table | A ceiling on live mounts (`--max-mounts`, 64 by default) | `enforces_the_mount_limit` |
 | One application spending that ceiling on everyone else's behalf | A per-application ration under it (`--max-mounts-per-app`, 16 by default), counting requests in flight | `enforces_the_per_application_limit` |
+| Slip past the ration by moving a mount (the mountpoint cannot be renamed, but its parent can, and the mount travels with it) | A record holds the directory its mount sits on open and finds the mount through that descriptor, not through the path it was made at; a moved mount still counts, is listed where it is, and can still be unmounted, including by `auto_unmount` | `moving_a_mount_does_not_free_its_place_in_the_ration`, `auto_unmount_finds_a_mount_that_was_moved` |
 | Unmount a stranger's filesystem that took over a mountpoint after ours went away | A record names *which mount*, not just which path: the kernel's non-recycled mount id where there is one (Linux 6.8+), the table's id and path otherwise | `a_replacement_mount_is_not_unmounted_on_a_stale_record`, `auto_unmount_does_not_take_a_mount_that_replaced_ours` |
 | Freeze the daemon for everyone | Mountpoint resolution runs on its own thread with a deadline; abandoned checks are counted and capped | `an_unresponsive_filesystem_cannot_wedge_the_daemon` |
 | Stop the daemon for everyone by giving a directory a name that is not UTF-8 (the parent of a mountpoint can be renamed, and the kernel writes the name into the mount table as raw bytes) | The mount table is read and compared as bytes; only filesystem type and source become text, for the journal | `a_name_that_is_not_utf8_in_the_mount_table_does_not_stop_the_daemon`, `a_path_that_is_not_utf8_is_read_byte_for_byte` |
@@ -328,7 +329,8 @@ upstream, and one of the concrete proposals this project carries to
   throughout. A record is only dropped after two readings agree it is gone,
   and never because the read failed — but two readings are not a proof.
 - **Recognising "the same mount" is exact only on Linux 6.8 and newer.** A
-  record is keyed by a mountpoint, and the path outlives the mount: if this
+  record finds its mount by place — the directory it sits on, followed
+  through an open descriptor — and a place outlives the mount: if this
   daemon's mount is removed by other means and another program mounts there,
   acting on the record would remove a filesystem the daemon never made. The
   check against that compares mount identity, and identity is where the
@@ -340,6 +342,12 @@ upstream, and one of the concrete proposals this project carries to
   happen to differ. The consequence when it does not is bounded — a FUSE
   mount of the user's own, inside an allowed root, unmounted when it should
   not have been — but it is not nothing.
+- **A mount moved out of the allowed roots stays counted but cannot be
+  unmounted through the daemon.** Moving it there takes write access outside
+  the roots, which an application confined to them does not have. The daemon
+  keeps the record — forgetting it would hand back a place in the ration —
+  and refuses an `Unmount` that names a path outside the roots, as it does
+  for any other.
 - **Mount options other than the refused ones are passed through** to
   `fusermount3` as the application gave them. The daemon does not attempt to
   understand them; it relies on nothing about them either (see above).

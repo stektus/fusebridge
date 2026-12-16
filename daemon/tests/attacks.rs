@@ -866,6 +866,148 @@ fn a_name_that_is_not_utf8_in_the_mount_table_does_not_stop_the_daemon() {
         .unwrap_or_else(|e| panic!("unmount: {e}\ndaemon journal:\n{}", fx.journal()));
 }
 
+/// Moving a mount must not take it off the books.
+///
+/// The directory a mount sits on cannot be renamed, but its parent can, and
+/// the mount travels with it. The daemon used to look its records up by the
+/// path they were made at, so a moved mount looked gone: the record was
+/// dropped, the application's ration freed, and the mount — still alive —
+/// could no longer be unmounted through the daemon. Repeated, that is as
+/// many mounts as the application likes.
+#[test]
+fn moving_a_mount_does_not_free_its_place_in_the_ration() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount3 is unavailable");
+        return;
+    }
+    let fx = Fixture::with_args(
+        "moved",
+        &[
+            "--allow-unsandboxed",
+            "--max-mounts",
+            "16",
+            "--max-mounts-per-app",
+            "2",
+        ],
+    );
+    let first = fx.mkdir("p/m");
+    fx.mount(&first, &[]).expect("the first mount");
+    let moved = fx.root.join("q/m");
+    std::fs::rename(fx.root.join("p"), fx.root.join("q"))
+        .expect("the parent of a mountpoint can be renamed");
+    assert!(is_mounted(&moved), "the mount must have travelled");
+
+    let second = fx.mkdir("second");
+    fx.mount(&second, &[]).expect("the second mount");
+    let third = fx.mkdir("third");
+    let refused = fx.mount(&third, &[]);
+    let still_listed: Vec<(String, String, String, String)> = fx
+        .proxy()
+        .call("ListMounts", &())
+        .expect("ListMounts must work");
+    let freed = fx.unmount(&moved);
+    // Remove whatever got through before asserting, so a failure here does
+    // not leave live mounts for the fixture to find.
+    if refused.is_ok() {
+        let _ = fx.unmount(&third);
+    }
+
+    let err = refused.expect_err(&format!(
+        "a moved mount must still count against the application\njournal:\n{}",
+        fx.journal()
+    ));
+    assert!(
+        err.contains("this application has reached its limit of 2"),
+        "the refusal must be the per-application one: {err}"
+    );
+    assert!(
+        still_listed
+            .iter()
+            .any(|(mp, ..)| Path::new(mp) == moved.as_path()),
+        "the moved mount must be listed where it now is: {still_listed:?}"
+    );
+    freed.unwrap_or_else(|e| {
+        panic!(
+            "the application must still be able to unmount its moved mount: {e}\njournal:\n{}",
+            fx.journal()
+        )
+    });
+    assert!(!is_mounted(&moved), "the moved mount must be gone");
+    fx.unmount(&second).unwrap();
+}
+
+/// A mount moved out of the roots altogether is still the application's
+/// mount and still counts; it just cannot be unmounted through the daemon by
+/// a path the daemon would refuse for anything else.
+#[test]
+fn a_mount_moved_out_of_the_roots_still_counts() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount3 is unavailable");
+        return;
+    }
+    let fx = Fixture::with_args(
+        "movedout",
+        &[
+            "--allow-unsandboxed",
+            "--max-mounts",
+            "16",
+            "--max-mounts-per-app",
+            "1",
+        ],
+    );
+    let dir = fx.mkdir("p/m");
+    fx.mount(&dir, &[]).expect("the first mount");
+    let outside = fx.tmp.join("out");
+    std::fs::rename(fx.root.join("p"), &outside).expect("move the parent out of the root");
+    let moved = outside.join("m");
+    assert!(is_mounted(&moved), "the mount must have travelled");
+
+    let other = fx.mkdir("other");
+    let refused = fx.mount(&other, &[]);
+    let unmount = fx.unmount(&moved);
+    if refused.is_ok() {
+        let _ = fx.unmount(&other);
+    }
+
+    let err = refused.expect_err("a mount moved out of the roots must still count");
+    assert!(err.contains("reached its limit of 1"), "{err}");
+    let err = unmount.expect_err("a path outside the roots must be refused");
+    assert!(err.contains("outside the allowed mount roots"), "{err}");
+    assert!(is_mounted(&moved), "the refusal must leave the mount alone");
+    // Fixture cleanup removes it: it is under the scratch directory.
+}
+
+/// `auto_unmount` must follow the mount too: the application that moved it
+/// and then died still asked for it to go.
+#[test]
+fn auto_unmount_finds_a_mount_that_was_moved() {
+    if !fuse_available() {
+        eprintln!("skipping: /dev/fuse or fusermount3 is unavailable");
+        return;
+    }
+    let fx = Fixture::new("automoved");
+    let dir = fx.mkdir("p/m");
+    let app_socket = fx
+        .mount_holding_socket(&dir, &["auto_unmount"])
+        .expect("auto_unmount must be accepted");
+    let moved = fx.root.join("q/m");
+    std::fs::rename(fx.root.join("p"), fx.root.join("q")).expect("rename the parent");
+    assert!(is_mounted(&moved), "the mount must have travelled");
+
+    fx.stop_serving();
+    unsafe { libc::close(app_socket) };
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while is_mounted(&moved) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !is_mounted(&moved),
+        "the moved mount outlived the application despite auto_unmount\n{}",
+        fx.journal()
+    );
+}
+
 /// Atomically swap two directory entries, whatever their types.
 /// This is how a real attacker swaps a directory for a symlink: the path
 /// is never missing, so there is no window in which the request simply
