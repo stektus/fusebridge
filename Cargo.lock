@@ -406,6 +406,7 @@ name = "fusebridge-shim"
 version = "0.1.0"
 dependencies = [
  "fusebridge-proto",
+ "libc",
  "zbus",
 ]
 

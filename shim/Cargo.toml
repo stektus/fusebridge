@@ -13,3 +13,4 @@ path = "src/main.rs"
 [dependencies]
 fusebridge-proto = { path = "../proto" }
 zbus = { workspace = true }
+libc = "0.2"

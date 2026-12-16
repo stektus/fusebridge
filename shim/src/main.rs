@@ -44,13 +44,17 @@ struct Args {
 /// and turned an unmount request into a mount request.
 fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String> {
     let mut args = Args::default();
+    let mut positional = Vec::new();
+    // Empty pieces (`rw,,ro`, a trailing comma) name no option; the daemon
+    // would refuse them, so they are not sent.
+    let add_options = |args: &mut Args, list: &str| {
+        args.options
+            .extend(list.split(',').filter(|o| !o.is_empty()).map(String::from));
+    };
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "--" => {
-                if let Some(mp) = it.next() {
-                    args.mountpoint = Some(mp);
-                }
-            }
+            // As with getopt: whatever follows is positional, dashes or not.
+            "--" => positional.extend(it.by_ref()),
             "-h" | "--help" => args.help = true,
             "-V" | "--version" => args.version = true,
             "-u" | "--unmount" => args.unmount = true,
@@ -60,15 +64,10 @@ fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String> {
             "--sync-init" => args.sync_init = true,
             "-o" | "--options" => {
                 let val = it.next().ok_or("-o requires an argument")?;
-                args.options.extend(val.split(',').map(String::from));
+                add_options(&mut args, &val);
             }
-            s if s.starts_with("--options=") => {
-                args.options
-                    .extend(s["--options=".len()..].split(',').map(String::from));
-            }
-            s if s.starts_with("-o") && s.len() > 2 => {
-                args.options.extend(s[2..].split(',').map(String::from));
-            }
+            s if s.starts_with("--options=") => add_options(&mut args, &s["--options=".len()..]),
+            s if s.starts_with("-o") && s.len() > 2 => add_options(&mut args, &s[2..]),
             s if s.starts_with("--") => return Err(format!("unrecognized option '{s}'")),
             s if s.starts_with('-') && s.len() > 1 => {
                 for c in s.chars().skip(1) {
@@ -82,9 +81,15 @@ fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String> {
                     }
                 }
             }
-            other => args.mountpoint = Some(other.to_string()),
+            _ => positional.push(arg),
         }
     }
+    // One mountpoint, as the real helper insists — except that, like it,
+    // help and version are answered before anything else is looked at.
+    if positional.len() > 1 && !args.help && !args.version {
+        return Err("extra arguments after the mountpoint".into());
+    }
+    args.mountpoint = positional.into_iter().next();
     // `--auto-unmount` together with mount options is an ordinary mount that
     // also wants cleanup — the flag spelling of the `auto_unmount` mount
     // option, which the daemon implements. Only the bare form, with nothing
@@ -180,18 +185,12 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
-    let comm_fd: i32 = std::env::var(COMMFD_ENV)
-        .map_err(|_| {
-            format!(
-                "{COMMFD_ENV} is not set. This fusermount3 is the fusebridge shim; \
-                 it only supports being called by a FUSE library, not direct mounting."
-            )
-        })?
-        .parse()
-        .map_err(|e| format!("bad {COMMFD_ENV} value: {e}"))?;
-    // SAFETY: the fd was inherited from the FUSE library across exec and
-    // stays open for the lifetime of this short-lived process.
-    let comm_fd = unsafe { BorrowedFd::borrow_raw(comm_fd) };
+    let comm_fd = comm_fd_from(&std::env::var(COMMFD_ENV).map_err(|_| {
+        format!(
+            "{COMMFD_ENV} is not set. This fusermount3 is the fusebridge shim; \
+             it only supports being called by a FUSE library, not direct mounting."
+        )
+    })?)?;
 
     proxy
         .call::<_, _, ()>(
@@ -200,6 +199,29 @@ fn run() -> Result<(), String> {
         )
         .map_err(|e| format!("mount refused: {}", call_error_message(&e)))?;
     Ok(())
+}
+
+/// The socket the FUSE library left open for the descriptor, checked
+/// before it is borrowed: `BorrowedFd` promises an open descriptor, and the
+/// number comes from the environment, which promises nothing.
+fn comm_fd_from(value: &str) -> Result<BorrowedFd<'static>, String> {
+    let raw: i32 = value
+        .parse()
+        .map_err(|e| format!("bad {COMMFD_ENV} value '{value}': {e}"))?;
+    if raw < 0 {
+        return Err(format!("bad {COMMFD_ENV} value '{value}': negative"));
+    }
+    // SAFETY: F_GETFD only reads the descriptor's flags; on a number that is
+    // not open it fails with EBADF and touches nothing.
+    if unsafe { libc::fcntl(raw, libc::F_GETFD) } < 0 {
+        return Err(format!(
+            "{COMMFD_ENV}={raw} is not an open descriptor: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: open, as just checked, and inherited across exec from the FUSE
+    // library; nothing in this short-lived process closes it.
+    Ok(unsafe { BorrowedFd::borrow_raw(raw) })
 }
 
 /// Whether errors should be swallowed, decided without parsing: the parse
@@ -352,6 +374,64 @@ mod tests {
     fn attached_o_value() {
         let a = parse(&["-orw,dev", "/m"]);
         assert_eq!(a.options, vec!["rw", "dev"]);
+    }
+
+    /// After `--` everything is a mountpoint, as with getopt: a name that
+    /// starts with a dash included, and an option-looking word too.
+    #[test]
+    fn everything_after_double_dash_is_positional() {
+        assert_eq!(parse(&["--", "-u"]).mountpoint.as_deref(), Some("-u"));
+        let a = parse(&["-o", "rw", "--", "--unmount"]);
+        assert!(!a.unmount, "a mountpoint named like a flag is not a flag");
+        assert_eq!(a.mountpoint.as_deref(), Some("--unmount"));
+    }
+
+    /// The real helper takes exactly one mountpoint and refuses the rest
+    /// ("extra arguments after the mountpoint"); taking the last one, as
+    /// this did, would mount somewhere the caller did not name first.
+    #[test]
+    fn a_second_mountpoint_is_an_error() {
+        for v in [
+            &["/a", "/b"][..],
+            &["--", "/a", "/b"],
+            &["/a", "--", "/b"],
+            &["-o", "rw", "/a", "-u", "/b"],
+        ] {
+            let err = parse_args(v.iter().map(|s| s.to_string())).unwrap_err();
+            assert!(err.contains("extra arguments"), "{v:?}: {err}");
+        }
+        // As with the real one, help and version are answered regardless.
+        assert!(parse(&["-h", "/a", "/b"]).help);
+        assert!(parse(&["-V", "/a", "/b"]).version);
+    }
+
+    #[test]
+    fn a_dash_after_double_dash_is_a_mountpoint_not_a_second_separator() {
+        assert_eq!(parse(&["--", "--"]).mountpoint.as_deref(), Some("--"));
+    }
+
+    /// `rw,,ro` and a trailing comma carry no option between the commas;
+    /// sent on, the daemon refuses the empty one and the mount with it.
+    #[test]
+    fn empty_options_are_dropped() {
+        assert_eq!(parse(&["-o", "rw,,ro,", "--", "/m"]).options, ["rw", "ro"]);
+        assert!(parse(&["-o", "", "--", "/m"]).options.is_empty());
+        assert_eq!(parse(&["-o,rw", "/m"]).options, ["rw"]);
+        assert_eq!(parse(&["--options=,ro", "/m"]).options, ["ro"]);
+    }
+
+    /// `borrow_raw` promises the descriptor is open; a negative number or
+    /// one that is closed must be refused before it is borrowed.
+    #[test]
+    fn a_comm_fd_that_is_not_open_is_refused() {
+        assert!(comm_fd_from("-1").is_err());
+        assert!(comm_fd_from("x").is_err());
+        assert!(comm_fd_from("").is_err());
+        // Far above anything this process has open.
+        assert!(comm_fd_from("1048575").is_err());
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let raw = std::os::fd::AsRawFd::as_raw_fd(&file).to_string();
+        assert!(comm_fd_from(&raw).is_ok());
     }
 
     #[test]
